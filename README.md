@@ -80,6 +80,15 @@ sub-accounts.
   - Note: Scopes are ignored when `is_admin` is `true` (admins have full access)
 - **Deprovision (Delete)**: Revoke pending teammate invitations
 
+## SSO Teammate Invitations
+- **Provision (Create)**: Create a single sign-on teammate through `POST /v3/sso/teammates` by targeting the `sso_teammate_invitation` resource type when creating the account. SendGrid creates the teammate immediately and sends no email, so the result is a `teammate` resource. SSO must be configured on the SendGrid account, and the email must match the address assigned to the user in your identity provider.
+  - `first_name`, `last_name`: Required
+  - `is_admin`: Whether the teammate has admin privileges (default: `false`)
+  - `persona`: SendGrid persona `accountant`, `developer`, `marketer` or `observer` (optional)
+  - `scopes`: List of permission scopes (optional; when omitted, SendGrid applies its own default)
+  - Note: Persona and scopes are ignored when `is_admin` is `true`; scopes are ignored when `persona` is set (the SendGrid API accepts only one of the three)
+  - Note: With two account types available, a create-account request must name its resource type (`teammate_invitation` or `sso_teammate_invitation`)
+
 ## Teammates
 - **Deprovision (Delete)**: Remove existing teammates from the SendGrid account
 

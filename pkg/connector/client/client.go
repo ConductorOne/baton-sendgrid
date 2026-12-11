@@ -41,6 +41,7 @@ var (
 	PendingTeammateEndpoint          = "v3/teammates/pending"
 	TeammateSubuserAccessEndpoint    = "v3/teammates/%s/subuser_access"
 	TeammateUpdatePermissionEndpoint = "/v3/teammates/%s"
+	SSOTeammatesEndpoint             = "v3/sso/teammates"
 
 	SubusersEndpoint              = "v3/subusers"
 	SpecificSubusersEndpoint      = "v3/subusers/%s"
@@ -122,6 +123,22 @@ func (h *SendGridClient) InviteTeammate(ctx context.Context, email string, scope
 	}
 
 	err := h.doRequest(ctx, http.MethodPost, uri, &response, bodyPost)
+	if err != nil {
+		return nil, err
+	}
+
+	return &response, nil
+}
+
+// CreateSSOTeammate creates a single sign-on teammate directly, with no email
+// invitation: the teammate's email address must match the identity assigned
+// to them in the account's IdP, and it becomes their username.
+// https://www.twilio.com/docs/sendgrid/api-reference/single-sign-on-teammates/create-sso-teammate
+func (h *SendGridClient) CreateSSOTeammate(ctx context.Context, teammate models.SSOTeammateCreate) (*models.SSOTeammate, error) {
+	uri := h.getUrl(SSOTeammatesEndpoint)
+	var response models.SSOTeammate
+
+	err := h.doRequest(ctx, http.MethodPost, uri, &response, teammate)
 	if err != nil {
 		return nil, err
 	}
