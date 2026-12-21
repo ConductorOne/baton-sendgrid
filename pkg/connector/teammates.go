@@ -271,9 +271,11 @@ func (u *teammateBuilder) Grants(ctx context.Context, resource *v2.Resource, opt
 		}
 	}
 
-	// Every scope emitted above is a scope resource with an "assigned"
-	// entitlement: scopeBuilder.List adds the scopes granted to each teammate
-	// to the catalog.
+	// scopeBuilder.List lists the scopes it reads with this same request, so a
+	// scope emitted above has an "assigned" entitlement when both reads return
+	// the same scopes (as on an http cache hit). Otherwise a scope granted
+	// between them yields a grant whose entitlement appears on the next sync;
+	// the SDK reports it as an aggregated warning.
 	return rv, &rs.SyncOpResults{NextPageToken: nextToken}, nil
 }
 
