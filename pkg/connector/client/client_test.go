@@ -167,6 +167,7 @@ func TestCustomErr_ErrorRendering(t *testing.T) {
 	require.Equal(t, "", CustomErr{}.Error())
 	require.Equal(t, "flat only", CustomErr{Message: "flat only"}.Error())
 	require.Equal(t, "unauthorized", CustomErr{Errors: []CustomErrField{{Message: "unauthorized"}}}.Error(), "an empty field is omitted")
+	require.Equal(t, "access forbidden", CustomErr{Errors: []CustomErrField{{Field: "null", Message: "access forbidden"}}}.Error(), `a "null" field is omitted`)
 	require.Equal(t,
 		"field: a, message: one; field: b, message: two",
 		CustomErr{Errors: []CustomErrField{{Field: "a", Message: "one"}, {Field: "b", Message: "two"}}}.Error())
@@ -182,7 +183,7 @@ func TestGetScopes_ErrorStatusKeepsGrpcCode(t *testing.T) {
 		code   codes.Code
 	}{
 		{http.StatusUnauthorized, `{"errors":[{"field":null,"message":"authorization required"}]}`, codes.Unauthenticated},
-		{http.StatusForbidden, `{"errors":[{"field":null,"message":"access forbidden"}]}`, codes.PermissionDenied},
+		{http.StatusForbidden, `{"errors":[{"message":"access forbidden","field":"null"}]}`, codes.PermissionDenied},
 		{http.StatusNotFound, `{"errors":[{"field":null,"message":"not found"}]}`, codes.NotFound},
 		{http.StatusTooManyRequests, `{"errors":[{"field":null,"message":"too many requests"}]}`, codes.Unavailable},
 		{http.StatusInternalServerError, `{"message":"internal error"}`, codes.Unavailable},
@@ -194,6 +195,7 @@ func TestGetScopes_ErrorStatusKeepsGrpcCode(t *testing.T) {
 		require.Error(t, err, tc.status)
 		require.Equal(t, tc.code, status.Code(err), tc.status)
 		require.NotContains(t, err.Error(), "\n", "the error renders on one line")
+		require.NotContains(t, err.Error(), "field: null", tc.status)
 		require.Empty(t, scopes, tc.status)
 	}
 }

@@ -56,7 +56,8 @@ type CustomErrField struct {
 }
 
 func (c CustomErrField) Error() string {
-	if c.Field == "" {
+	// SendGrid sends "field": null, and on some 403s the string "null".
+	if c.Field == "" || c.Field == "null" {
 		return c.Message
 	}
 	return fmt.Sprintf("field: %s, message: %s", c.Field, c.Message)
