@@ -559,3 +559,71 @@ func TestScopeBuilder_List_TeammateRemovedSinceListingIsSkipped(t *testing.T) {
 	require.Contains(t, got, "zz.offcatalog.parent.read")
 	require.NotContains(t, got, "zz.offcatalog.sub.read")
 }
+
+// subuserAccessForbiddenFake answers subuser_access like SendGrid does for a
+// teammate that only exists inside a subuser: 403 when read with
+// on-behalf-of. Parent-scope reads succeed with no subuser access.
+type subuserAccessForbiddenFake struct {
+	*catalogFake
+}
+
+func (f *subuserAccessForbiddenFake) GetTeammatesSubAccess(_ context.Context, _ sgclient.Username, _ *pagination.Token, onBehalfOf sgclient.OnBehalfOf) ([]*models.TeammateSubuser, string, error) {
+	if onBehalfOf != "" {
+		return nil, "", status.Error(codes.PermissionDenied, "403 Forbidden")
+	}
+	return nil, "", nil
+}
+
+// TestScopeGrants_SubaccountScopesOutsideBothCatalogsResolve is the
+// sync-level regression for off-catalog scopes: it runs the teammate List
+// (parent and subuser flows) and Grants the way the syncer does, with the
+// expected subuser_access 403 for the sub-account teammate, and proves every
+// scope grant — including scopes absent from the static floor and
+// GET /v3/scopes on both a parent admin and a sub-account teammate — points at
+// a scope resource in the catalog, so it resolves to an "assigned"
+// entitlement.
+func TestScopeGrants_SubaccountScopesOutsideBothCatalogsResolve(t *testing.T) {
+	ctx := context.Background()
+	client := &subuserAccessForbiddenFake{catalogFake: newCatalogFake()}
+
+	// Entitlement IDs exactly as the syncer stores them: scopeBuilder.List,
+	// then scopeBuilder.Entitlements for each listed scope.
+	sb := newScopeBuilder(client, false)
+	scopes, _, err := sb.List(ctx, nil, rs.SyncOpAttrs{})
+	require.NoError(t, err)
+	entitlementIDs := make(map[string]struct{}, len(scopes))
+	for _, scope := range scopes {
+		ents, _, err := sb.Entitlements(ctx, scope, rs.SyncOpAttrs{})
+		require.NoError(t, err)
+		for _, e := range ents {
+			entitlementIDs[e.GetId()] = struct{}{}
+		}
+	}
+	require.Len(t, entitlementIDs, len(scopes), "one entitlement per scope resource")
+
+	session := newFakeSessionStore()
+	tb := newTeammateBuilder(client, false)
+	teammates := drainTeammateList(t, tb, nil, session)
+	sub1ResourceID, err := rs.NewResourceID(subuserResourceType, 1)
+	require.NoError(t, err)
+	teammates = append(teammates, drainTeammateList(t, tb, sub1ResourceID, session)...)
+	require.Len(t, teammates, 2, "parent admin once, sub-account teammate once")
+
+	granted := make(map[string][]string)
+	for _, tm := range teammates {
+		grants, results, err := tb.Grants(ctx, tm, rs.SyncOpAttrs{PageToken: pagination.Token{}})
+		require.NoError(t, err, "the subuser_access 403 for %s must be tolerated", tm.Id.Resource)
+		require.Empty(t, results.NextPageToken)
+		for _, g := range grants {
+			res := g.GetEntitlement().GetResource()
+			if res.GetId().GetResourceType() != scopeResourceType.Id {
+				continue
+			}
+			require.Contains(t, entitlementIDs, g.GetEntitlement().GetId(), "scope grant references an entitlement that is never created")
+			granted[tm.Id.Resource] = append(granted[tm.Id.Resource], res.GetId().GetResource())
+		}
+	}
+
+	require.ElementsMatch(t, []string{"billing.read", "mail.send", "zz.offcatalog.parent.read"}, granted["admin-1"])
+	require.ElementsMatch(t, []string{"mail.send", "zz.offcatalog.sub.read"}, granted["local-1"])
+}
