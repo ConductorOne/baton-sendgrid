@@ -37,9 +37,9 @@ func (r *scopeBuilder) ResourceType(ctx context.Context) *v2.ResourceType {
 
 // List emits the scope catalog: the static floor, the live GET /v3/scopes
 // response, and every scope currently granted to a synced teammate. The last
-// part guarantees that each scope grant teammateBuilder.Grants emits has a
-// scope resource and an "assigned" entitlement, even for scopes SendGrid
-// grants but lists nowhere else (e.g. billing.* on some keys).
+// part gives each scope grant teammateBuilder.Grants emits a scope resource
+// and an "assigned" entitlement, including scopes GET /v3/scopes omits (a live
+// account reported billing.* on teammates but not in GET /v3/scopes).
 func (r *scopeBuilder) List(ctx context.Context, _ *v2.ResourceId, _ rs.SyncOpAttrs) ([]*v2.Resource, *rs.SyncOpResults, error) {
 	l := ctxzap.Extract(ctx)
 
@@ -68,17 +68,18 @@ func (r *scopeBuilder) List(ctx context.Context, _ *v2.ResourceId, _ rs.SyncOpAt
 		catalog[Scope(scope)] = struct{}{}
 	}
 	var offCatalog []string
-	for _, scope := range observed {
-		if isTeammateNonGrantScope(Scope(scope)) {
+	for scope := range observed {
+		if isTeammateNonGrantScope(scope) {
 			continue
 		}
-		if _, ok := catalog[Scope(scope)]; ok {
+		if _, ok := catalog[scope]; ok {
 			continue
 		}
-		catalog[Scope(scope)] = struct{}{}
-		offCatalog = append(offCatalog, scope)
+		catalog[scope] = struct{}{}
+		offCatalog = append(offCatalog, string(scope))
 	}
 	if len(offCatalog) > 0 {
+		slices.Sort(offCatalog)
 		l.Debug("baton-sendgrid: adding teammate scopes absent from the static and live catalogs", zap.Strings("scopes", offCatalog))
 	}
 
@@ -116,20 +117,26 @@ func (r *scopeBuilder) Grants(_ context.Context, _ *v2.Resource, _ rs.SyncOpAttr
 	return nil, &rs.SyncOpResults{}, nil
 }
 
-// observedScopes returns the scopes granted to every teammate the teammate
-// builder emits: parent-scope teammates and, unless subusers are ignored, the
-// sub-account-only teammates of each subuser (read with on-behalf-of). It
-// issues the same GET requests teammateBuilder.List/Grants issue, so the http
-// cache serves them once per sync.
-func (r *scopeBuilder) observedScopes(ctx context.Context) ([]string, error) {
+// observedScopes returns the set of scopes granted to every teammate the
+// teammate builder emits: parent-scope teammates and, unless subusers are
+// ignored, the sub-account-only teammates of each subuser (read with
+// on-behalf-of). These are the GET requests teammateBuilder.List/Grants issue,
+// so the http cache usually serves them once per sync.
+func (r *scopeBuilder) observedScopes(ctx context.Context) (map[Scope]struct{}, error) {
 	l := ctxzap.Extract(ctx)
 
-	var rv []string
+	rv := make(map[Scope]struct{})
+	addScopes := func(scopes []string) {
+		for _, scope := range scopes {
+			rv[Scope(scope)] = struct{}{}
+		}
+	}
+
 	parentTeammates := make(map[string]struct{})
 	err := forEachTeammate(ctx, r.client, "", func(tm *models.Teammate) error {
 		parentTeammates[tm.Username] = struct{}{}
 		scopes, err := r.teammateScopes(ctx, tm.Username, "")
-		rv = append(rv, scopes...)
+		addScopes(scopes)
 		return err
 	})
 	if err != nil {
@@ -140,6 +147,14 @@ func (r *scopeBuilder) observedScopes(ctx context.Context) ([]string, error) {
 		return rv, nil
 	}
 
+	// A sub-account-only teammate is read under every subuser that lists it,
+	// so the catalog does not depend on which subuser emits it. The teammate
+	// builder reads it under only one of them, so a failed read is an error
+	// only when no read of that teammate succeeded.
+	read := make(map[string]struct{})
+	var failed []string
+	readErrs := make(map[string]error)
+
 	token := &pagination.Token{}
 	for {
 		subusers, next, err := r.client.GetSubusers(ctx, token)
@@ -148,23 +163,28 @@ func (r *scopeBuilder) observedScopes(ctx context.Context) ([]string, error) {
 		}
 
 		for _, su := range subusers {
-			// Every sub-account-only teammate is read under each subuser it is
-			// listed for, so the catalog does not depend on which subuser the
-			// teammate builder emits it under.
-			var detailErr error
-			err := forEachTeammate(ctx, r.client, sgclient.OnBehalfOf(su.Username), func(tm *models.Teammate) error {
+			obo := sgclient.OnBehalfOf(su.Username)
+			err := forEachTeammate(ctx, r.client, obo, func(tm *models.Teammate) error {
 				if _, ok := parentTeammates[tm.Username]; ok {
 					return nil
 				}
-				scopes, err := r.teammateScopes(ctx, tm.Username, sgclient.OnBehalfOf(su.Username))
-				rv = append(rv, scopes...)
-				detailErr = err
-				return err
+				scopes, err := r.teammateScopes(ctx, tm.Username, obo)
+				if err != nil {
+					if _, seen := readErrs[tm.Username]; !seen {
+						failed = append(failed, tm.Username)
+						readErrs[tm.Username] = err
+					}
+					l.Debug("baton-sendgrid: failed to read subuser teammate scopes", zap.String("subuser_username", su.Username), zap.String("username", tm.Username), zap.Error(err))
+					return nil
+				}
+				read[tm.Username] = struct{}{}
+				addScopes(scopes)
+				return nil
 			})
 			if err != nil {
 				// Same tolerance as teammateBuilder.listSubuserTeammates: a
 				// subuser the key cannot list teammates for contributes none.
-				if detailErr == nil && status.Code(err) == codes.PermissionDenied {
+				if status.Code(err) == codes.PermissionDenied {
 					l.Debug("baton-sendgrid: missing permission to list teammates for subuser, skipping its scopes", zap.String("subuser_username", su.Username), zap.Error(err))
 					continue
 				}
@@ -173,10 +193,17 @@ func (r *scopeBuilder) observedScopes(ctx context.Context) ([]string, error) {
 		}
 
 		if next == "" || len(subusers) == 0 {
-			return rv, nil
+			break
 		}
 		token = &pagination.Token{Token: next}
 	}
+
+	for _, username := range failed {
+		if _, ok := read[username]; !ok {
+			return nil, readErrs[username]
+		}
+	}
+	return rv, nil
 }
 
 // teammateScopes returns the scopes SendGrid reports for a teammate. A

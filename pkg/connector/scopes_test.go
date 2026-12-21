@@ -461,6 +461,49 @@ func (f *subuserReadErrFake) GetSpecificTeammate(ctx context.Context, username s
 	return f.catalogFake.GetSpecificTeammate(ctx, username, onBehalfOf)
 }
 
+// TestScopeBuilder_List_SubuserTeammateReadFailsUnderOneSubuser proves a
+// sub-account teammate listed under two subusers contributes its scopes when
+// one read fails and the other succeeds, and that the read error is returned
+// only when every read of that teammate fails.
+func TestScopeBuilder_List_SubuserTeammateReadFailsUnderOneSubuser(t *testing.T) {
+	newFake := func(failing ...sgclient.OnBehalfOf) *oboReadErrFake {
+		client := newCatalogFake()
+		local := client.subuserTeammates["sub1"][1]
+		client.subusers = append(client.subusers, models.Subuser{Id: 2, Username: "sub2", Email: "sub2@example.com"})
+		client.subuserTeammates["sub2"] = []*models.Teammate{local}
+		client.teammateScopesBy[catalogKey("sub2", "local-1")] = []string{"mail.send", "zz.offcatalog.sub.read"}
+		errs := make(map[sgclient.OnBehalfOf]error)
+		for _, obo := range failing {
+			errs[obo] = status.Error(codes.Unavailable, "503 Service Unavailable")
+		}
+		return &oboReadErrFake{catalogFake: client, errs: errs}
+	}
+
+	for _, failing := range []sgclient.OnBehalfOf{"sub1", "sub2"} {
+		got := listScopeCatalog(t, newScopeBuilder(newFake(failing), false))
+		require.Contains(t, got, "zz.offcatalog.sub.read", "read failing under %s", failing)
+	}
+
+	client := newFake("sub1", "sub2")
+	rv, _, err := newScopeBuilder(client, false).List(context.Background(), nil, rs.SyncOpAttrs{})
+	require.ErrorIs(t, err, client.errs["sub1"])
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.Empty(t, rv)
+}
+
+// oboReadErrFake fails teammate reads made on behalf of the given subusers.
+type oboReadErrFake struct {
+	*catalogFake
+	errs map[sgclient.OnBehalfOf]error
+}
+
+func (f *oboReadErrFake) GetSpecificTeammate(ctx context.Context, username sgclient.Username, onBehalfOf sgclient.OnBehalfOf) (*models.TeammateScope, error) {
+	if err := f.errs[onBehalfOf]; err != nil {
+		return nil, err
+	}
+	return f.catalogFake.GetSpecificTeammate(ctx, username, onBehalfOf)
+}
+
 // TestScopeBuilder_List_TeammateRemovedSinceListingIsSkipped proves a teammate
 // deleted between the listing and its read (404) contributes no scopes and
 // does not fail the catalog.
