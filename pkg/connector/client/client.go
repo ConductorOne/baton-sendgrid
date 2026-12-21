@@ -492,20 +492,20 @@ func (h *SendGridClient) doRequest(
 	// bodies into res and drop decode errors on non-2xx responses.
 	respBody, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
-		return errors.Join(err, fmt.Errorf("reading response body: %w", readErr))
+		return withDetail(err, fmt.Errorf("reading response body: %w", readErr))
 	}
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if res != nil && len(respBody) == 0 {
 			// An empty body where JSON is expected is an error, never an
 			// empty result that would read as "no teammates" or "no scopes".
-			return errors.Join(err, errors.New("empty response body where JSON was expected"))
+			return withDetail(err, errors.New("empty response body where JSON was expected"))
 		}
 		// Callers that expect no response body pass a nil res; decoding into
 		// nil fails on any body, so it is skipped.
 		if res != nil {
 			if unmarshalErr := json.Unmarshal(respBody, res); unmarshalErr != nil {
-				return errors.Join(err, fmt.Errorf("decoding response into %T: %w", res, unmarshalErr))
+				return withDetail(err, fmt.Errorf("decoding response into %T: %w", res, unmarshalErr))
 			}
 		}
 		if err != nil {
@@ -515,14 +515,22 @@ func (h *SendGridClient) doRequest(
 	}
 
 	// err already carries the gRPC code uhttp maps from the HTTP status
-	// (uhttp.GrpcCodeFromHTTPStatus): join the vendor detail onto it rather
+	// (uhttp.GrpcCodeFromHTTPStatus): append the vendor detail to it rather
 	// than replacing it, so callers can check status.Code(err). An unparseable
 	// error body only loses the detail.
 	var cErr CustomErr
 	_ = json.Unmarshal(respBody, &cErr)
-	errOut := err
 	if s := cErr.Error(); s != "" {
-		errOut = errors.Join(err, errors.New(s))
+		return withDetail(err, errors.New(s))
 	}
-	return errOut
+	return err
+}
+
+// withDetail appends detail to err on one line. err stays wrapped, so
+// status.Code still reads its gRPC code; a nil err yields detail alone.
+func withDetail(err error, detail error) error {
+	if err == nil {
+		return detail
+	}
+	return fmt.Errorf("%w: %w", err, detail)
 }

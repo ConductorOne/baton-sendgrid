@@ -193,6 +193,7 @@ func TestGetScopes_ErrorStatusKeepsGrpcCode(t *testing.T) {
 
 		require.Error(t, err, tc.status)
 		require.Equal(t, tc.code, status.Code(err), tc.status)
+		require.NotContains(t, err.Error(), "\n", "the error renders on one line")
 		require.Empty(t, scopes, tc.status)
 	}
 }
