@@ -196,6 +196,38 @@ func TestScopeBuilder_List_UnionFloorAndLive(t *testing.T) {
 	}
 }
 
+// TestScopeBuilder_List_ExcludesNonGrantFlagsFromLiveCatalog proves the
+// account/UI state flags GET /v3/scopes returns never become scope resources,
+// so they are never offered as assignable entitlements.
+func TestScopeBuilder_List_ExcludesNonGrantFlagsFromLiveCatalog(t *testing.T) {
+	flags := []string{
+		"2fa_exempt",
+		"2fa_required",
+		"sender_verification_eligible",
+		"sender_verification_legacy",
+		"signup.trigger_confirmation",
+		"ui.confirm_email",
+		"ui.provision",
+		"ui.signup_complete",
+	}
+	client := &scopeStateFake{
+		scopes: append([]string{"mail.send", "sso.settings.read"}, flags...),
+	}
+
+	sb := newScopeBuilder(client)
+	rv, _, err := sb.List(context.Background(), nil, rs.SyncOpAttrs{})
+	require.NoError(t, err)
+
+	got := make(map[string]struct{}, len(rv))
+	for _, r := range rv {
+		got[r.Id.Resource] = struct{}{}
+	}
+	require.Contains(t, got, "sso.settings.read", "live-only grantable scope must still be added")
+	for _, flag := range flags {
+		require.NotContains(t, got, flag, "non-grantable flag %s must not become a scope resource", flag)
+	}
+}
+
 // TestScopeBuilder_List_GetScopesErrorPropagates proves a GetScopes failure
 // fails the sync: List returns a wrapped error, never empty-with-nil-error
 // (S1/I4) and never a floor fallback.

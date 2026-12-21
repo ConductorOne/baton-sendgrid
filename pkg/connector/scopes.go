@@ -40,6 +40,11 @@ func (r *scopeBuilder) List(ctx context.Context, _ *v2.ResourceId, _ rs.SyncOpAt
 		catalog[scope] = struct{}{}
 	}
 	for _, scope := range live {
+		// GET /v3/scopes also returns account/UI state flags; they are never
+		// assignable, so they must not become scope entitlements.
+		if isTeammateNonGrantScope(Scope(scope)) {
+			continue
+		}
 		catalog[Scope(scope)] = struct{}{}
 	}
 
