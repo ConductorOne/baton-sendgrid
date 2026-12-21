@@ -267,7 +267,7 @@ func (u *teammateBuilder) Grants(ctx context.Context, resource *v2.Resource, opt
 			rv = append(rv, grant.NewGrant(scopeRs, assignedEntitlement, resource.Id))
 		}
 		if len(excluded) > 0 {
-			logger.Debug("baton-sendgrid: excluding non-grantable scopes per teammateNonGrantScopes rule (CXH-2196)", zap.Strings("scopes", excluded))
+			logger.Debug("baton-sendgrid: excluding non-grantable scopes", zap.Strings("scopes", excluded))
 		}
 	}
 

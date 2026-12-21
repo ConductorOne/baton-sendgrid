@@ -159,11 +159,8 @@ func TestScopeBuilder_Grant_AlreadyGrantedUsesLiveScopes(t *testing.T) {
 	require.Zero(t, client.cachedReads, "the read feeding SetTeammateScopes must bypass the http cache")
 }
 
-// TestScopeBuilder_List_UnionFloorAndLive proves the catalog is the sorted
-// union of the immutable floor with the live GET /v3/scopes response (AC3,
-// I2): a floor-only scope is still listed when live omits it, a live-only
-// scope is added, output is sorted by scope string, and there are no
-// duplicates.
+// TestScopeBuilder_List_UnionFloorAndLive proves the catalog is the sorted,
+// duplicate-free union of the static floor and the GET /v3/scopes response.
 func TestScopeBuilder_List_UnionFloorAndLive(t *testing.T) {
 	client := &scopeStateFake{
 		scopes: []string{"mail.send", "sso.settings.read", "alerts.read"}, // alerts.read is in the floor too
@@ -177,7 +174,7 @@ func TestScopeBuilder_List_UnionFloorAndLive(t *testing.T) {
 	var got []string
 	for _, r := range rv {
 		require.Equal(t, scopeResourceType.Id, r.Id.ResourceType)
-		require.Equal(t, string(Scope(r.Id.Resource)), r.Id.Resource, "scope resource ID must be the vendor scope string (I1)")
+		require.Equal(t, string(Scope(r.Id.Resource)), r.Id.Resource, "scope resource ID must be the vendor scope string")
 		got = append(got, r.Id.Resource)
 	}
 
@@ -194,7 +191,7 @@ func TestScopeBuilder_List_UnionFloorAndLive(t *testing.T) {
 		seen[s] = struct{}{}
 	}
 
-	// The union must be a superset of the floor (additive-only, B-series).
+	// The union is a superset of the floor.
 	for scope := range SendGridScopes {
 		require.Contains(t, seen, string(scope), "floor scope %s must still be listed", scope)
 	}
@@ -531,14 +528,10 @@ func (f *subuserAccessForbiddenFake) GetTeammatesSubAccess(_ context.Context, _ 
 	return nil, "", nil
 }
 
-// TestScopeGrants_SubaccountScopesOutsideBothCatalogsResolve is the
-// sync-level regression for off-catalog scopes: it runs the teammate List
-// (parent and subuser flows) and Grants the way the syncer does, with the
-// expected subuser_access 403 for the sub-account teammate, and proves every
-// scope grant — including scopes absent from the static floor and
-// GET /v3/scopes on both a parent admin and a sub-account teammate — points at
-// a scope resource in the catalog, so it resolves to an "assigned"
-// entitlement.
+// TestScopeGrants_SubaccountScopesOutsideBothCatalogsResolve runs the teammate
+// List (parent and subuser) and Grants as the syncer does, with the expected
+// subuser_access 403, and proves every scope grant resolves to an "assigned"
+// entitlement, including scopes absent from the floor and GET /v3/scopes.
 func TestScopeGrants_SubaccountScopesOutsideBothCatalogsResolve(t *testing.T) {
 	ctx := context.Background()
 	client := &subuserAccessForbiddenFake{catalogFake: newCatalogFake()}

@@ -6,15 +6,12 @@ import (
 
 type Scope string
 
-// SendGridScopes is the compatibility floor for the scope resource catalog.
-// GET /v3/scopes returns only the scopes assigned to the authenticating key,
-// so on a restricted key a live-only catalog would mass-remove today's
-// resources (forbidden: BUGBOT B-series). billing.* is granted on teammates
-// yet absent from GET /v3/scopes, so no fixed list may govern grant emission
-// (CXH-2196). This floor is the only part of the catalog guaranteed across
-// keys: scopeBuilder.List emits the sorted union of this floor, the live
-// GET /v3/scopes response and the scopes granted to synced teammates, and the
-// last two depend on the key and the account.
+// SendGridScopes is the floor of the scope resource catalog and the only part
+// guaranteed across API keys. scopeBuilder.List adds the GET /v3/scopes
+// response (the authenticating key's scopes) and the scopes granted to synced
+// teammates, which depend on the key and the account. Grant emission is not
+// gated on any list: a live account reported billing.* on teammates but not in
+// GET /v3/scopes.
 var SendGridScopes = map[Scope]struct{}{
 	"access_settings.activity.read":             {},
 	"access_settings.whitelist.create":          {},
@@ -215,13 +212,10 @@ var SendGridScopes = map[Scope]struct{}{
 	"whitelabel.update":                         {},
 }
 
-// teammateNonGrantScopes and teammateNonGrantPrefixes are account/UI state
-// flags SendGrid reports in a teammate's scopes array that are not grantable
-// permissions. CXH-2196 AC2: excluding them is an explicit documented rule,
-// not a silent fallthrough. Every other string — including scopes absent
-// from both this floor and GET /v3/scopes — is emitted as a grant, and
-// scopeBuilder.List adds it to the catalog. The same rule keeps these flags
-// out of the catalog when GET /v3/scopes returns them.
+// teammateNonGrantScopes and teammateNonGrantPrefixes are the account/UI state
+// flags a live account reported in teammate scopes and in GET /v3/scopes; they
+// are not grantable permissions, so they are never emitted as grants or scope
+// resources. Every other scope a teammate holds is emitted as a grant.
 var teammateNonGrantScopes = map[Scope]struct{}{
 	"2fa_exempt":                   {},
 	"2fa_required":                 {},

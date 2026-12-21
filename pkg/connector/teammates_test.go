@@ -95,8 +95,8 @@ type fakeSendGridClient struct {
 	scopesErr error
 
 	// teammateScopes/teammateScopesErr drive GetSpecificTeammate's scope
-	// payload; when teammateScopes is nil the pre-existing
-	// lookup-globalTeammates behavior applies.
+	// payload; when teammateScopes is nil the teammate is looked up in
+	// globalTeammates.
 	teammateScopes    []string
 	teammateScopesErr error
 }
@@ -143,8 +143,7 @@ func (f *fakeSendGridClient) GetSubuserUsernameByID(_ context.Context, subuserID
 // globalTeammates, mirroring the real API's 404-for-missing behavior.
 // teammateScopes, when non-nil, overrides the scope payload (and the username
 // is echoed from the request); teammateScopesErr short-circuits with the
-// error. When both are unset the original lookup behavior applies so the
-// existing List tests' fixtures keep working.
+// error. When both are unset the teammate is looked up in globalTeammates.
 func (f *fakeSendGridClient) GetSpecificTeammate(_ context.Context, username sgclient.Username, onBehalfOf sgclient.OnBehalfOf) (*models.TeammateScope, error) {
 	if f.teammateScopesErr != nil {
 		return nil, f.teammateScopesErr
@@ -432,12 +431,9 @@ func (c *logCapture) Write(ent zapcore.Entry, fields []zapcore.Field) error {
 func (c *logCapture) Sync() error { return nil }
 
 // TestTeammateBuilder_Grants_EmitsEveryReportedScope proves every scope
-// string SendGrid reports on a teammate yields a grant — including the
-// documented dropped families and email_testing, which is absent from BOTH
-// the compatibility floor (pkg/connector/scopes_static.go) and the fixture's
-// live v3/scopes list. billing.create IS in the compatibility floor but is
-// absent from the live /v3/scopes list (AC1/AC7, I1). The old catalog-gate
-// skip line must never fire again.
+// SendGrid reports on a teammate yields a grant, including email_testing
+// (absent from the static floor and the fixture's GET /v3/scopes list) and
+// billing.create (in the floor, absent from that list).
 func TestTeammateBuilder_Grants_EmitsEveryReportedScope(t *testing.T) {
 	logs := &logCapture{LevelEnabler: zapcore.DebugLevel}
 	ctx := ctxzap.ToContext(context.Background(), zap.New(logs))
@@ -483,16 +479,16 @@ func TestTeammateBuilder_Grants_EmitsEveryReportedScope(t *testing.T) {
 	for _, scope := range reported {
 		require.Contains(t, emitted, scope, "scope %s must be emitted as a grant", scope)
 	}
-	require.Contains(t, emitted, "email_testing", "scope absent from both the floor and the live list must still be emitted (AC1)")
+	require.Contains(t, emitted, "email_testing", "scope absent from both the floor and the live list must still be emitted")
 
 	for _, e := range logs.entries {
-		require.NotEqual(t, "baton-sendgrid: skipping unknown scope", e.message, "the old drop path must never fire (AC7)")
+		require.NotEqual(t, "baton-sendgrid: skipping unknown scope", e.message, "no reported scope is skipped")
 	}
 }
 
-// TestTeammateBuilder_Grants_ExcludesPseudoFlags proves the only
-// non-emission path is the explicit, documented pseudo-flag rule, logged once
-// per teammate at Debug with the rule name (AC2, L1/L4).
+// TestTeammateBuilder_Grants_ExcludesPseudoFlags proves the only scopes not
+// emitted are the non-grantable state flags, logged once per teammate at
+// Debug.
 func TestTeammateBuilder_Grants_ExcludesPseudoFlags(t *testing.T) {
 	logs := &logCapture{LevelEnabler: zapcore.DebugLevel}
 	ctx := ctxzap.ToContext(context.Background(), zap.New(logs))
@@ -519,7 +515,7 @@ func TestTeammateBuilder_Grants_ExcludesPseudoFlags(t *testing.T) {
 	require.Len(t, grants, 1, "exactly one grantable scope in the fixture")
 	require.Equal(t, "mail.send", grants[0].GetEntitlement().GetResource().GetId().GetResource())
 
-	const exclusionMsg = "baton-sendgrid: excluding non-grantable scopes per teammateNonGrantScopes rule (CXH-2196)"
+	const exclusionMsg = "baton-sendgrid: excluding non-grantable scopes"
 	var exclusionEntries []logEntry
 	for _, e := range logs.entries {
 		if e.message == exclusionMsg {
