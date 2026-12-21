@@ -2,7 +2,6 @@ package connector
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"testing"
 
@@ -233,31 +232,41 @@ func TestScopeBuilder_List_ExcludesNonGrantFlagsFromLiveCatalog(t *testing.T) {
 	}
 }
 
-// liveScopesCase runs scopeBuilder.List with no retry delay and returns the
-// catalog and the captured logs.
-func liveScopesCase(t *testing.T, client *catalogFake) (map[string]struct{}, *logCapture) {
-	t.Helper()
+// TestScopeBuilder_List_LiveScopesErrorFailsList proves a failed
+// GET /v3/scopes fails the List with the request's gRPC code after one call,
+// with no Warn line: the syncer retries Unavailable and DeadlineExceeded and
+// surfaces the others, and no smaller catalog is emitted.
+func TestScopeBuilder_List_LiveScopesErrorFailsList(t *testing.T) {
+	for _, code := range []codes.Code{
+		codes.Unauthenticated,
+		codes.PermissionDenied,
+		codes.NotFound,
+		codes.Unavailable,
+		codes.DeadlineExceeded,
+	} {
+		client := newCatalogFake()
+		client.scopesErr = status.Error(code, "scopes request failed")
+		logs := &logCapture{LevelEnabler: zapcore.DebugLevel}
+		ctx := ctxzap.ToContext(context.Background(), zap.New(logs))
 
-	logs := &logCapture{LevelEnabler: zapcore.DebugLevel}
-	ctx := ctxzap.ToContext(context.Background(), zap.New(logs))
+		rv, _, err := newScopeBuilder(client, false).List(ctx, nil, rs.SyncOpAttrs{})
 
-	sb := newScopeBuilder(client, false)
-	sb.liveScopesRetryDelay = 0
-	rv, results, err := sb.List(ctx, nil, rs.SyncOpAttrs{})
-	require.NoError(t, err, "a GET /v3/scopes failure must not fail the sync")
-	require.NotNil(t, results)
-
-	got := make(map[string]struct{}, len(rv))
-	for _, r := range rv {
-		got[r.Id.Resource] = struct{}{}
+		require.Error(t, err, code.String())
+		require.Equal(t, code, status.Code(err), code.String())
+		require.Empty(t, rv, code.String())
+		require.Equal(t, 1, client.scopesCalls, code.String())
+		require.Empty(t, logsAtLevel(logs, zapcore.WarnLevel), code.String())
 	}
-	return got, logs
 }
 
-// requireFallbackCatalog asserts the catalog is exactly the static floor plus
-// the scopes observed on teammates, with no live-only scope.
-func requireFallbackCatalog(t *testing.T, got map[string]struct{}) {
-	t.Helper()
+// TestScopeBuilder_List_LiveScopesEmptyUsesStaticAndObserved proves an empty
+// GET /v3/scopes response is a valid catalog: the List succeeds with the
+// static floor plus the scopes observed on teammates.
+func TestScopeBuilder_List_LiveScopesEmptyUsesStaticAndObserved(t *testing.T) {
+	client := newCatalogFake()
+	client.scopes = []string{}
+
+	got := listScopeCatalog(t, newScopeBuilder(client, false))
 
 	for scope := range SendGridScopes {
 		require.Contains(t, got, string(scope))
@@ -266,6 +275,7 @@ func requireFallbackCatalog(t *testing.T, got map[string]struct{}) {
 	require.Contains(t, got, "zz.offcatalog.sub.read")
 	require.NotContains(t, got, "zz.live.only.read")
 	require.Len(t, got, len(SendGridScopes)+2)
+	require.Equal(t, 1, client.scopesCalls)
 }
 
 func logsAtLevel(logs *logCapture, level zapcore.Level) []logEntry {
@@ -276,94 +286,6 @@ func logsAtLevel(logs *logCapture, level zapcore.Level) []logEntry {
 		}
 	}
 	return rv
-}
-
-// TestScopeBuilder_List_LiveScopesForbiddenFallsBack proves a 403 from
-// GET /v3/scopes (a key without the scope-list permission) falls back to the
-// static and observed catalog after one call, with a single Warn line since
-// the operator can fix it.
-func TestScopeBuilder_List_LiveScopesForbiddenFallsBack(t *testing.T) {
-	client := newCatalogFake()
-	client.scopesErr = status.Error(codes.PermissionDenied, "403 Forbidden")
-
-	got, logs := liveScopesCase(t, client)
-
-	requireFallbackCatalog(t, got)
-	require.Equal(t, 1, client.scopesCalls, "a 403 is not retried")
-	warns := logsAtLevel(logs, zapcore.WarnLevel)
-	require.Len(t, warns, 1)
-	require.Contains(t, warns[0].message, "lacks permission to list scopes")
-}
-
-// TestScopeBuilder_List_LiveScopesUnavailableFallsBack proves a persistent
-// 5xx (Unavailable) is retried a bounded number of times, then falls back
-// without failing the sync and without a Warn line. Returning Unavailable to
-// the syncer would make it retry without limit.
-func TestScopeBuilder_List_LiveScopesUnavailableFallsBack(t *testing.T) {
-	for _, code := range []codes.Code{codes.Unavailable, codes.DeadlineExceeded} {
-		client := newCatalogFake()
-		client.scopesErr = status.Error(code, "500 Internal Server Error")
-
-		got, logs := liveScopesCase(t, client)
-
-		requireFallbackCatalog(t, got)
-		require.Equal(t, liveScopesAttempts, client.scopesCalls, code.String())
-		require.Empty(t, logsAtLevel(logs, zapcore.WarnLevel), "transient failures log at Debug only")
-		require.NotEmpty(t, logsAtLevel(logs, zapcore.DebugLevel))
-	}
-}
-
-// TestScopeBuilder_List_LiveScopesOtherErrorFallsBack proves a non-retryable
-// error other than 403 falls back after one call, at Debug.
-func TestScopeBuilder_List_LiveScopesOtherErrorFallsBack(t *testing.T) {
-	client := newCatalogFake()
-	client.scopesErr = errors.New("baton-sendgrid: decoding response")
-
-	got, logs := liveScopesCase(t, client)
-
-	requireFallbackCatalog(t, got)
-	require.Equal(t, 1, client.scopesCalls)
-	require.Empty(t, logsAtLevel(logs, zapcore.WarnLevel))
-}
-
-// TestScopeBuilder_List_LiveScopesRecoversAfterRetry proves a transient
-// failure followed by success uses the live catalog.
-func TestScopeBuilder_List_LiveScopesRecoversAfterRetry(t *testing.T) {
-	client := newCatalogFake()
-	client.scopesErrs = []error{status.Error(codes.Unavailable, "503 Service Unavailable")}
-
-	got, logs := liveScopesCase(t, client)
-
-	require.Equal(t, 2, client.scopesCalls)
-	require.Contains(t, got, "zz.live.only.read")
-	require.Empty(t, logsAtLevel(logs, zapcore.WarnLevel))
-}
-
-// TestScopeBuilder_List_LiveScopesEmptyFallsBack proves an empty
-// GET /v3/scopes response leaves the static and observed catalog intact.
-func TestScopeBuilder_List_LiveScopesEmptyFallsBack(t *testing.T) {
-	client := newCatalogFake()
-	client.scopes = []string{}
-
-	got, logs := liveScopesCase(t, client)
-
-	requireFallbackCatalog(t, got)
-	require.Equal(t, 1, client.scopesCalls)
-	require.Empty(t, logsAtLevel(logs, zapcore.WarnLevel))
-}
-
-// TestScopeBuilder_List_CanceledContextFails proves cancellation is not
-// mistaken for a GET /v3/scopes failure to fall back from.
-func TestScopeBuilder_List_CanceledContextFails(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	client := newCatalogFake()
-	client.scopesErr = status.Error(codes.Canceled, "context canceled")
-
-	rv, _, err := newScopeBuilder(client, false).List(ctx, nil, rs.SyncOpAttrs{})
-	require.ErrorIs(t, err, context.Canceled)
-	require.Empty(t, rv)
 }
 
 // catalogFake reports per-teammate scopes, keyed by on-behalf-of and username,
@@ -379,9 +301,6 @@ type catalogFake struct {
 	listErrBy map[string]error
 	// detailErr fails every GetSpecificTeammate call.
 	detailErr error
-	// scopesErrs fails successive GetScopes calls in order before falling
-	// through to the embedded scopes/scopesErr.
-	scopesErrs []error
 
 	detailCalls []string
 	scopesCalls int
@@ -400,11 +319,6 @@ func (f *catalogFake) GetTeammates(ctx context.Context, pToken *pagination.Token
 
 func (f *catalogFake) GetScopes(ctx context.Context) ([]string, error) {
 	f.scopesCalls++
-	if len(f.scopesErrs) > 0 {
-		err := f.scopesErrs[0]
-		f.scopesErrs = f.scopesErrs[1:]
-		return nil, err
-	}
 	return f.fakeSendGridClient.GetScopes(ctx)
 }
 

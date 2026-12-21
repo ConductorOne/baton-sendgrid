@@ -183,16 +183,18 @@ func TestCustomErr_ErrorRendering(t *testing.T) {
 	require.True(t, strings.Contains(CustomErr{Message: "m", Errors: []CustomErrField{{Field: "f", Message: "g"}}}.Error(), "; "))
 }
 
-// GetScopes must keep the gRPC code of a failed GET /v3/scopes, since
-// scopeBuilder.List picks its log level and retry policy from it: 403 is
-// PermissionDenied (not retried), 5xx is Unavailable (bounded retry).
+// GetScopes keeps the gRPC code of a failed GET /v3/scopes, which
+// scopeBuilder.List returns to the syncer to decide retries.
 func TestGetScopes_ErrorStatusKeepsGrpcCode(t *testing.T) {
 	for _, tc := range []struct {
 		status int
 		body   string
 		code   codes.Code
 	}{
+		{http.StatusUnauthorized, `{"errors":[{"field":null,"message":"authorization required"}]}`, codes.Unauthenticated},
 		{http.StatusForbidden, `{"errors":[{"field":null,"message":"access forbidden"}]}`, codes.PermissionDenied},
+		{http.StatusNotFound, `{"errors":[{"field":null,"message":"not found"}]}`, codes.NotFound},
+		{http.StatusTooManyRequests, `{"errors":[{"field":null,"message":"too many requests"}]}`, codes.Unavailable},
 		{http.StatusInternalServerError, `{"message":"internal error"}`, codes.Unavailable},
 	} {
 		c, _ := newTestClient(t, tc.status, tc.body)
