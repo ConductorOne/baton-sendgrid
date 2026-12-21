@@ -60,6 +60,9 @@ type Connector struct {
 	// filter. Named for the skip condition so the zero value is safe: main.go
 	// registers a zero-value Connector{} as the capabilities factory.
 	skipScopeResourceType bool
+	// skipTeammateResourceType reports whether teammate is excluded from the
+	// sync filter, under the same zero-value rule.
+	skipTeammateResourceType bool
 }
 
 // ResourceSyncers returns a ResourceSyncerV2 for each resource type that should be synced from the upstream service.
@@ -67,7 +70,7 @@ func (d *Connector) ResourceSyncers(ctx context.Context) []connectorbuilder.Reso
 	return []connectorbuilder.ResourceSyncerV2{
 		newTeammateBuilder(d.client, d.skipScopeResourceType),
 		newTeammateInvitationBuilder(d.client),
-		newScopeBuilder(d.client, d.ignoreSubusers),
+		newScopeBuilder(d.client, d.ignoreSubusers, d.skipTeammateResourceType),
 		newSubuserBuilder(d.client, d.ignoreSubusers),
 	}
 }
@@ -128,15 +131,16 @@ func (d *Connector) Validate(ctx context.Context) (annotations.Annotations, erro
 }
 
 // New returns a new instance of the connector.
-func New(ctx context.Context, sgClient SendGridClient, ignoreSubusers bool, skipScopeResourceType bool) (*Connector, error) {
+func New(ctx context.Context, sgClient SendGridClient, ignoreSubusers bool, skipScopeResourceType bool, skipTeammateResourceType bool) (*Connector, error) {
 	if sgClient == nil {
 		return nil, ErrSendgridClientNotProvided
 	}
 
 	return &Connector{
-		client:                sgClient,
-		ignoreSubusers:        ignoreSubusers,
-		skipScopeResourceType: skipScopeResourceType,
+		client:                   sgClient,
+		ignoreSubusers:           ignoreSubusers,
+		skipScopeResourceType:    skipScopeResourceType,
+		skipTeammateResourceType: skipTeammateResourceType,
 	}, nil
 }
 
@@ -172,8 +176,9 @@ func NewLambdaConnector(ctx context.Context, cfg *config.Sendgrid, opts *cli.Con
 
 	// nil opts means no filter, so nothing is skipped.
 	skipScopeResourceType := opts != nil && !opts.WillSyncResourceType(scopeResourceType.Id)
+	skipTeammateResourceType := opts != nil && !opts.WillSyncResourceType(teammateResourceType.Id)
 
-	cb, err := New(ctx, sendGridClient, sendgridIgnoreSubusers, skipScopeResourceType)
+	cb, err := New(ctx, sendGridClient, sendgridIgnoreSubusers, skipScopeResourceType, skipTeammateResourceType)
 	if err != nil {
 		return nil, nil, fmt.Errorf("baton-sendgrid: error creating connector: %w", err)
 	}

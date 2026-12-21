@@ -33,6 +33,9 @@ type scopeBuilder struct {
 	// synced, their teammates are not emitted, so their scopes are not
 	// collected for the catalog either.
 	ignoreSubusers bool
+	// skipTeammateResourceType reports whether teammate is excluded from the
+	// sync filter; no scope grant is emitted then, so teammates are not read.
+	skipTeammateResourceType bool
 }
 
 const assignedEntitlement = "assigned"
@@ -125,7 +128,7 @@ func (r *scopeBuilder) List(ctx context.Context, _ *v2.ResourceId, opts rs.SyncO
 }
 
 // listCatalog returns the static floor and the live GET /v3/scopes response,
-// sorted, and queues the teammate walk.
+// sorted, and queues the teammate walk when teammates are synced.
 func (r *scopeBuilder) listCatalog(ctx context.Context, bag *pagination.Bag) ([]Scope, error) {
 	// A failed GET /v3/scopes fails the List with the request's gRPC code, so
 	// the syncer retries transient errors instead of syncing a smaller catalog.
@@ -147,7 +150,11 @@ func (r *scopeBuilder) listCatalog(ctx context.Context, bag *pagination.Bag) ([]
 		catalog[Scope(scope)] = struct{}{}
 	}
 
-	bag.Push(pagination.PageState{ResourceTypeID: scopePhaseParentTeammates})
+	// Without synced teammates no scope grant is emitted, so the scopes they
+	// hold are not needed.
+	if !r.skipTeammateResourceType {
+		bag.Push(pagination.PageState{ResourceTypeID: scopePhaseParentTeammates})
+	}
 	return sortedScopes(catalog), nil
 }
 
@@ -555,10 +562,11 @@ func (r *scopeBuilder) Revoke(ctx context.Context, g *v2.Grant) (annotations.Ann
 	return nil, nil
 }
 
-func newScopeBuilder(c SendGridClient, ignoreSubusers bool) *scopeBuilder {
+func newScopeBuilder(c SendGridClient, ignoreSubusers bool, skipTeammateResourceType bool) *scopeBuilder {
 	return &scopeBuilder{
-		resourceType:   scopeResourceType,
-		client:         c,
-		ignoreSubusers: ignoreSubusers,
+		resourceType:             scopeResourceType,
+		client:                   c,
+		ignoreSubusers:           ignoreSubusers,
+		skipTeammateResourceType: skipTeammateResourceType,
 	}
 }

@@ -105,7 +105,7 @@ func TestScopeBuilder_Grant_ConsecutiveGrantsDoNotOverwriteEachOther(t *testing.
 	ctx := context.Background()
 	client := &scopeStateFake{live: []string{"alerts.read", "mail.send"}}
 	principal := teammatePrincipal(t)
-	sb := newScopeBuilder(client, false)
+	sb := newScopeBuilder(client, false, false)
 
 	_, _, err := sb.Grant(ctx, principal, scopeEntitlementFor(t, "api_keys.read"))
 	require.NoError(t, err)
@@ -124,7 +124,7 @@ func TestScopeBuilder_Revoke_ReadsLiveScopes(t *testing.T) {
 	ctx := context.Background()
 	client := &scopeStateFake{live: []string{"alerts.read", "mail.send"}}
 	principal := teammatePrincipal(t)
-	sb := newScopeBuilder(client, false)
+	sb := newScopeBuilder(client, false, false)
 
 	_, _, err := sb.Grant(ctx, principal, scopeEntitlementFor(t, "api_keys.read"))
 	require.NoError(t, err)
@@ -146,7 +146,7 @@ func TestScopeBuilder_Grant_AlreadyGrantedUsesLiveScopes(t *testing.T) {
 	ctx := context.Background()
 	client := &scopeStateFake{live: []string{"alerts.read"}}
 	principal := teammatePrincipal(t)
-	sb := newScopeBuilder(client, false)
+	sb := newScopeBuilder(client, false, false)
 
 	_, _, err := sb.Grant(ctx, principal, scopeEntitlementFor(t, "api_keys.read"))
 	require.NoError(t, err)
@@ -166,7 +166,7 @@ func TestScopeBuilder_List_UnionFloorAndLive(t *testing.T) {
 		scopes: []string{"mail.send", "sso.settings.read", "alerts.read"}, // alerts.read is in the floor too
 	}
 
-	sb := newScopeBuilder(client, false)
+	sb := newScopeBuilder(client, false, false)
 	rv, results, err := sb.List(context.Background(), nil, rs.SyncOpAttrs{})
 	require.NoError(t, err)
 	require.NotNil(t, results)
@@ -215,7 +215,7 @@ func TestScopeBuilder_List_ExcludesNonGrantFlagsFromLiveCatalog(t *testing.T) {
 		scopes: append([]string{"mail.send", "sso.settings.read"}, flags...),
 	}
 
-	sb := newScopeBuilder(client, false)
+	sb := newScopeBuilder(client, false, false)
 	rv, _, err := sb.List(context.Background(), nil, rs.SyncOpAttrs{})
 	require.NoError(t, err)
 
@@ -246,7 +246,7 @@ func TestScopeBuilder_List_LiveScopesErrorFailsList(t *testing.T) {
 		logs := &logCapture{LevelEnabler: zapcore.DebugLevel}
 		ctx := ctxzap.ToContext(context.Background(), zap.New(logs))
 
-		rv, _, err := newScopeBuilder(client, false).List(ctx, nil, rs.SyncOpAttrs{})
+		rv, _, err := newScopeBuilder(client, false, false).List(ctx, nil, rs.SyncOpAttrs{})
 
 		require.Error(t, err, code.String())
 		require.Equal(t, code, status.Code(err), code.String())
@@ -263,7 +263,7 @@ func TestScopeBuilder_List_LiveScopesEmptyUsesStaticAndObserved(t *testing.T) {
 	client := newCatalogFake()
 	client.scopes = []string{}
 
-	got := listScopeCatalog(t, newScopeBuilder(client, false))
+	got := listScopeCatalog(t, newScopeBuilder(client, false, false))
 
 	for scope := range SendGridScopes {
 		require.Contains(t, got, string(scope))
@@ -402,7 +402,7 @@ func listScopeCatalog(t *testing.T, sb *scopeBuilder) map[string]struct{} {
 func TestScopeBuilder_List_AddsScopesGrantedToTeammates(t *testing.T) {
 	client := newCatalogFake()
 
-	got := listScopeCatalog(t, newScopeBuilder(client, false))
+	got := listScopeCatalog(t, newScopeBuilder(client, false, false))
 
 	require.Contains(t, got, "zz.offcatalog.parent.read", "parent teammate scope outside both catalogs")
 	require.Contains(t, got, "zz.offcatalog.sub.read", "sub-account teammate scope outside both catalogs")
@@ -425,7 +425,7 @@ func TestScopeBuilder_List_AddsScopesGrantedToTeammates(t *testing.T) {
 func TestScopeBuilder_List_IgnoreSubusersSkipsSubuserTeammates(t *testing.T) {
 	client := newCatalogFake()
 
-	got := listScopeCatalog(t, newScopeBuilder(client, true))
+	got := listScopeCatalog(t, newScopeBuilder(client, true, false))
 
 	require.Contains(t, got, "zz.offcatalog.parent.read")
 	require.NotContains(t, got, "zz.offcatalog.sub.read")
@@ -439,7 +439,7 @@ func TestScopeBuilder_List_SubuserTeammatesForbiddenIsSkipped(t *testing.T) {
 	client := newCatalogFake()
 	client.listErrBy = map[string]error{"sub1": status.Error(codes.PermissionDenied, "403 Forbidden")}
 
-	got := listScopeCatalog(t, newScopeBuilder(client, false))
+	got := listScopeCatalog(t, newScopeBuilder(client, false, false))
 
 	require.Contains(t, got, "zz.offcatalog.parent.read")
 	require.NotContains(t, got, "zz.offcatalog.sub.read")
@@ -454,7 +454,7 @@ func TestScopeBuilder_List_TeammateReadErrorPropagates(t *testing.T) {
 		client := newCatalogFake()
 		client.detailErr = status.Error(code, "teammate read failed")
 
-		rv, err := drainScopeList(t, newScopeBuilder(client, false))
+		rv, err := drainScopeList(t, newScopeBuilder(client, false, false))
 		require.Error(t, err, code.String())
 		require.ErrorIs(t, err, client.detailErr, code.String())
 		require.NotContains(t, resourceIDs(rv), "zz.offcatalog.parent.read", code.String())
@@ -463,7 +463,7 @@ func TestScopeBuilder_List_TeammateReadErrorPropagates(t *testing.T) {
 	// A 403 on a sub-account teammate's read propagates too, with its code.
 	readErr := status.Error(codes.PermissionDenied, "403 Forbidden")
 	sub := &subuserReadErrFake{catalogFake: newCatalogFake(), err: readErr}
-	_, err := drainScopeList(t, newScopeBuilder(sub, false))
+	_, err := drainScopeList(t, newScopeBuilder(sub, false, false))
 	require.Error(t, err)
 	require.Equal(t, codes.PermissionDenied, status.Code(err))
 	require.Contains(t, err.Error(), "local-1")
@@ -509,12 +509,12 @@ func TestScopeBuilder_List_SubuserTeammateReadFailsUnderOneSubuser(t *testing.T)
 	}
 
 	for _, failing := range []sgclient.OnBehalfOf{"sub1", "sub2"} {
-		got := listScopeCatalog(t, newScopeBuilder(newFake(failing), false))
+		got := listScopeCatalog(t, newScopeBuilder(newFake(failing), false, false))
 		require.Contains(t, got, "zz.offcatalog.sub.read", "read failing under %s", failing)
 	}
 
 	client := newFake("sub1", "sub2")
-	_, err := drainScopeList(t, newScopeBuilder(client, false))
+	_, err := drainScopeList(t, newScopeBuilder(client, false, false))
 	require.Error(t, err)
 	require.Equal(t, codes.Unavailable, status.Code(err))
 	require.Contains(t, err.Error(), "local-1")
@@ -540,7 +540,7 @@ func TestScopeBuilder_List_TeammateRemovedSinceListingIsSkipped(t *testing.T) {
 	client := newCatalogFake()
 	delete(client.teammateScopesBy, catalogKey("sub1", "local-1"))
 
-	got := listScopeCatalog(t, newScopeBuilder(client, false))
+	got := listScopeCatalog(t, newScopeBuilder(client, false, false))
 
 	require.Contains(t, got, "zz.offcatalog.parent.read")
 	require.NotContains(t, got, "zz.offcatalog.sub.read")
@@ -585,7 +585,7 @@ func TestScopeGrants_SubaccountScopesOutsideBothCatalogsResolve(t *testing.T) {
 
 	// Entitlement IDs exactly as the syncer stores them: scopeBuilder.List,
 	// then scopeBuilder.Entitlements for each listed scope.
-	sb := newScopeBuilder(client, false)
+	sb := newScopeBuilder(client, false, false)
 	scopes, err := drainScopeList(t, sb)
 	require.NoError(t, err)
 	scopes = uniqueResources(scopes)

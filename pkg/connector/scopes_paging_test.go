@@ -152,7 +152,7 @@ type scopeListCall struct {
 
 // walkScopeList drives List through a real client against api, as the syncer
 // does, and records the requests and resources of every call.
-func walkScopeList(t *testing.T, api *pagedSendGrid, ignoreSubusers bool) ([]scopeListCall, error) {
+func walkScopeList(t *testing.T, api *pagedSendGrid, ignoreSubusers, skipTeammates bool) ([]scopeListCall, error) {
 	t.Helper()
 
 	srv := httptest.NewServer(api)
@@ -160,7 +160,7 @@ func walkScopeList(t *testing.T, api *pagedSendGrid, ignoreSubusers bool) ([]sco
 	ctx := ctxzap.ToContext(context.Background(), zap.NewNop())
 	client, err := sgclient.NewClient(ctx, srv.URL, "test-api-key")
 	require.NoError(t, err)
-	sb := newScopeBuilder(client, ignoreSubusers)
+	sb := newScopeBuilder(client, ignoreSubusers, skipTeammates)
 
 	session := newFakeSessionStore()
 	var calls []scopeListCall
@@ -213,7 +213,7 @@ func callWithRequest(t *testing.T, calls []scopeListCall, request string) scopeL
 // scope resources, and that the page token carries only cursor state.
 func TestScopeList_OneVendorPagePerCall(t *testing.T) {
 	api := newPagedSendGrid()
-	calls, err := walkScopeList(t, api, false)
+	calls, err := walkScopeList(t, api, false, false)
 	require.NoError(t, err)
 
 	// The first call is the catalog page alone, and it continues.
@@ -274,10 +274,23 @@ func TestScopeList_OneVendorPagePerCall(t *testing.T) {
 	require.Contains(t, all, "GET /v3/teammates obo=s2 offset=0")
 }
 
+// TestScopeList_TeammatesNotSyncedMakesNoTeammateCalls proves the catalog
+// skips the teammate and subuser walk when teammates are excluded from the
+// sync: one List call, one GET /v3/scopes.
+func TestScopeList_TeammatesNotSyncedMakesNoTeammateCalls(t *testing.T) {
+	calls, err := walkScopeList(t, newPagedSendGrid(), false, true)
+	require.NoError(t, err)
+	require.Len(t, calls, 1)
+	require.Equal(t, []string{"GET /v3/scopes"}, calls[0].requests)
+	require.Empty(t, calls[0].next)
+	require.Contains(t, calls[0].scopes, "zz.live.read")
+	require.NotContains(t, calls[0].scopes, "zz.parent.page2.read")
+}
+
 // TestScopeList_IgnoreSubusersMakesNoSubuserCalls proves the walk stops after
 // the parent teammates when subusers are ignored.
 func TestScopeList_IgnoreSubusersMakesNoSubuserCalls(t *testing.T) {
-	calls, err := walkScopeList(t, newPagedSendGrid(), true)
+	calls, err := walkScopeList(t, newPagedSendGrid(), true, false)
 	require.NoError(t, err)
 	for _, c := range calls {
 		for _, r := range c.requests {
@@ -300,7 +313,7 @@ func TestScopeList_LaterPageErrorKeepsCode(t *testing.T) {
 	} {
 		api := newPagedSendGrid()
 		api.failStatus = map[string]int{line: map[codes.Code]int{codes.Unavailable: http.StatusInternalServerError, codes.Unauthenticated: http.StatusUnauthorized}[want]}
-		calls, err := walkScopeList(t, api, false)
+		calls, err := walkScopeList(t, api, false, false)
 		require.Error(t, err, line)
 		require.Equal(t, want, status.Code(err), line)
 		require.Greater(t, len(calls), 1, line)
@@ -308,7 +321,7 @@ func TestScopeList_LaterPageErrorKeepsCode(t *testing.T) {
 
 	api := newPagedSendGrid()
 	api.failStatus = map[string]int{"GET /v3/teammates obo=s3 offset=2": http.StatusForbidden}
-	calls, err := walkScopeList(t, api, false)
+	calls, err := walkScopeList(t, api, false, false)
 	require.NoError(t, err)
 	catalog := make(map[string]struct{})
 	for _, c := range calls {
