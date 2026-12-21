@@ -153,7 +153,8 @@ func (h *SendGridClient) DeleteTeammate(ctx context.Context, username Username, 
 
 // GetSpecificTeammate Retrieve a specific teammate with scopes.
 // onBehalfOf, when non-empty, scopes the lookup to a subuser. Pass "" to look up
-// the teammate at parent scope. The response is http-cached, so this is for
+// the teammate at parent scope. A NotFound error (HTTP 404) means the teammate
+// does not exist at that scope. The response is http-cached, so this is for
 // read-only callers (sync); reads whose result feeds a write must use
 // GetSpecificTeammateNoCache.
 func (h *SendGridClient) GetSpecificTeammate(ctx context.Context, username Username, onBehalfOf OnBehalfOf) (*models.TeammateScope, error) {
