@@ -404,6 +404,7 @@ func TestTeammateBuilder_Grants_SkipScopeResourceType(t *testing.T) {
 // its fields, so tests can assert on the Debug logs the builder emits
 // (zaptest/observer is not vendored in this repo).
 type logEntry struct {
+	level   zapcore.Level
 	message string
 	fields  *zapcore.MapObjectEncoder
 }
@@ -425,7 +426,7 @@ func (c *logCapture) Write(ent zapcore.Entry, fields []zapcore.Field) error {
 	for _, f := range fields {
 		f.AddTo(m)
 	}
-	c.entries = append(c.entries, logEntry{message: ent.Message, fields: m})
+	c.entries = append(c.entries, logEntry{level: ent.Level, message: ent.Message, fields: m})
 	return nil
 }
 func (c *logCapture) Sync() error { return nil }

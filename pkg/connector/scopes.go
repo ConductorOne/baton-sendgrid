@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	sgclient "github.com/conductorone/baton-sendgrid/pkg/connector/client"
 	"github.com/conductorone/baton-sendgrid/pkg/connector/models"
@@ -27,10 +28,16 @@ type scopeBuilder struct {
 	// synced, their teammates are not emitted, so their scopes are not
 	// collected for the catalog either.
 	ignoreSubusers bool
+	// liveScopesRetryDelay is the linear backoff step between GET /v3/scopes
+	// attempts.
+	liveScopesRetryDelay time.Duration
 }
 
 const (
 	assignedEntitlement = "assigned"
+
+	liveScopesAttempts   = 3
+	liveScopesRetryDelay = time.Second
 )
 
 func (r *scopeBuilder) ResourceType(ctx context.Context) *v2.ResourceType {
@@ -45,9 +52,9 @@ func (r *scopeBuilder) ResourceType(ctx context.Context) *v2.ResourceType {
 func (r *scopeBuilder) List(ctx context.Context, _ *v2.ResourceId, _ rs.SyncOpAttrs) ([]*v2.Resource, *rs.SyncOpResults, error) {
 	l := ctxzap.Extract(ctx)
 
-	live, err := r.client.GetScopes(ctx)
+	live, err := r.liveScopes(ctx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("baton-sendgrid: failed to get scope catalog: %w", err)
+		return nil, nil, err
 	}
 
 	observed, err := r.observedScopes(ctx)
@@ -114,6 +121,48 @@ func (r *scopeBuilder) Entitlements(_ context.Context, resource *v2.Resource, _ 
 // Grants returns empty — scope grants are emitted by teammateBuilder.Grants.
 func (r *scopeBuilder) Grants(_ context.Context, _ *v2.Resource, _ rs.SyncOpAttrs) ([]*v2.Grant, *rs.SyncOpResults, error) {
 	return nil, &rs.SyncOpResults{}, nil
+}
+
+// liveScopes fetches GET /v3/scopes. The live catalog is optional: the static
+// floor and the observed scopes already cover every grant, so a failure falls
+// back to them instead of failing the sync. Transient failures are retried a
+// bounded number of times here and are never returned, because the syncer
+// retries Unavailable without an attempt limit. Only context cancellation is
+// returned.
+func (r *scopeBuilder) liveScopes(ctx context.Context) ([]string, error) {
+	l := ctxzap.Extract(ctx)
+
+	var err error
+	for attempt := 1; attempt <= liveScopesAttempts; attempt++ {
+		var live []string
+		live, err = r.client.GetScopes(ctx)
+		if err == nil {
+			if len(live) == 0 {
+				l.Debug("baton-sendgrid: GET /v3/scopes returned no scopes, using the static and observed scope catalog")
+			}
+			return live, nil
+		}
+
+		code := status.Code(err)
+		if (code != codes.Unavailable && code != codes.DeadlineExceeded) || attempt == liveScopesAttempts {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Duration(attempt) * r.liveScopesRetryDelay):
+		}
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if status.Code(err) == codes.PermissionDenied {
+		l.Warn("baton-sendgrid: API key lacks permission to list scopes (GET /v3/scopes), using the static and observed scope catalog", zap.Error(err))
+	} else {
+		l.Debug("baton-sendgrid: GET /v3/scopes failed, using the static and observed scope catalog", zap.Error(err))
+	}
+	return nil, nil
 }
 
 // observedScopes returns the scopes granted to every teammate the teammate
@@ -314,8 +363,9 @@ func (r *scopeBuilder) Revoke(ctx context.Context, g *v2.Grant) (annotations.Ann
 
 func newScopeBuilder(c SendGridClient, ignoreSubusers bool) *scopeBuilder {
 	return &scopeBuilder{
-		resourceType:   scopeResourceType,
-		client:         c,
-		ignoreSubusers: ignoreSubusers,
+		resourceType:         scopeResourceType,
+		client:               c,
+		ignoreSubusers:       ignoreSubusers,
+		liveScopesRetryDelay: liveScopesRetryDelay,
 	}
 }
