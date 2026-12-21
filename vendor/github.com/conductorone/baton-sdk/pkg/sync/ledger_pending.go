@@ -25,6 +25,7 @@ func (s *syncer) actionFromPending(work c1zstore.LedgerWork) (Action, error) {
 	action.WorkPageToken = work.Action.Identity.PageToken
 	action.Spawned = work.Action.Spawned
 	action.TypeScopedPlanned = work.TypeScopedPlanned
+	action.WindowPages = work.WindowPages
 	return action, nil
 }
 
@@ -32,11 +33,12 @@ func (s *syncer) pendingForAction(action *Action) c1zstore.LedgerWork {
 	identity := ledgerIdentity(action)
 	identity.PageToken = action.WorkPageToken
 	return c1zstore.LedgerWork{SyncID: s.syncID, ID: action.WorkID, Revision: action.WorkRevision,
-		Action: c1zstore.LedgerChild{Identity: identity, Spawned: action.Spawned}, TypeScopedPlanned: action.TypeScopedPlanned}
+		Action: c1zstore.LedgerChild{Identity: identity, Spawned: action.Spawned}, TypeScopedPlanned: action.TypeScopedPlanned,
+		WindowPages: action.WindowPages}
 }
 
 func (s *syncer) refreshPendingWindow(ctx context.Context) error {
-	work, phase, err := s.caps.pageLedger.PendingWork(ctx, 0, maxPeekActionsCount)
+	work, phase, err := s.store.PendingWork(ctx, 0, maxPeekActionsCount)
 	if err != nil {
 		return err
 	}
@@ -76,7 +78,7 @@ func (s *syncer) refreshPendingWindow(ctx context.Context) error {
 
 func (s *syncer) pendingRefill(ctx context.Context, op ActionOp, after *uint64) ([]*Action, error) {
 	for {
-		work, phase, err := s.caps.pageLedger.PendingWorkAfter(ctx, *after, pendingAdmissionWindow)
+		work, phase, err := s.store.PendingWorkAfter(ctx, *after, pendingAdmissionWindow)
 		if err != nil {
 			return nil, err
 		}
@@ -136,6 +138,7 @@ func (s *syncer) publishPendingTransition(ctx context.Context, action *Action, n
 	defer s.run.mu.Unlock()
 	updated := s.run.actions[action.ID]
 	updated.PageToken = next
+	updated.WindowPages = action.WindowPages
 	updated.WorkPageToken = next
 	updated.WorkRevision = action.WorkRevision + 1
 	s.run.actions[action.ID] = updated
@@ -166,9 +169,6 @@ func pendingSeeds(actions []ledgerAction) []c1zstore.LedgerWork {
 }
 
 func (s *syncer) runPendingLocalStep(ctx context.Context, action *Action, handler func() error) error {
-	if !s.ledgered {
-		return handler()
-	}
 	s.run.mu.RLock()
 	beforeTotal := s.run.completedActions
 	beforeCount := s.run.actionCounts[action.Op.String()]

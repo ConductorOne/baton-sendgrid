@@ -42,7 +42,7 @@ func (e *Engine) ArchiveLedgerReport(ctx context.Context) ([]byte, error) {
 		if !e.IsSealed() {
 			return errors.New("ledger archive requires a sealed sync")
 		}
-		record, err := e.LatestFinishedSyncRecord(ctx, func(v3.SyncType) bool { return true })
+		record, err := e.syncRuns.LatestFinishedSyncRecord(ctx, func(v3.SyncType) bool { return true })
 		if err != nil {
 			return err
 		}
@@ -215,6 +215,39 @@ func (e *Engine) GetArchivedLedgerOptions(ctx context.Context, attempt string) (
 		if attempt == "" || options.Attempt == attempt {
 			return &options, nil
 		}
+	}
+	return nil, nil
+}
+
+// GetCollectionLedgerOptions returns the collection pass's LedgerReportOptions
+// for syncID. It reads LedgerFactFirstReportOptions before LedgerFactReportOptions
+// because a follow-on only-expand-grants pass overwrites LedgerFactReportOptions
+// while leaving LedgerFactFirstReportOptions intact. Falls back to live ledger
+// facts when no archive record exists (bare EndSync).
+func (e *Engine) GetCollectionLedgerOptions(ctx context.Context, syncID string) (*c1zstore.LedgerReportOptions, error) {
+	archive, err := e.readLedgerArchive(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var facts map[string]string
+	if archive != nil && (syncID == "" || archive.SyncID == syncID) {
+		facts = archive.Facts
+	} else {
+		facts, err = e.Ledger().Facts(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, key := range []string{c1zstore.LedgerFactFirstReportOptions, c1zstore.LedgerFactReportOptions} {
+		value, found := facts[key]
+		if !found {
+			continue
+		}
+		var options c1zstore.LedgerReportOptions
+		if err := json.Unmarshal([]byte(value), &options); err != nil {
+			return nil, err
+		}
+		return &options, nil
 	}
 	return nil, nil
 }
