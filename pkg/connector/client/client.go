@@ -56,20 +56,21 @@ type CustomErrField struct {
 }
 
 func (c CustomErrField) Error() string {
+	if c.Field == "" {
+		return c.Message
+	}
 	return fmt.Sprintf("field: %s, message: %s", c.Field, c.Message)
 }
 
-// CustomErr binds both vendor error envelope shapes observed on the SendGrid
-// API: the fielded {"errors":[...]} array and the flat {"message": "..."} —
-// so neither variant's detail is silently dropped.
+// CustomErr binds both error envelopes the SendGrid API returns: the fielded
+// {"errors":[...]} array and the flat {"message": "..."}.
 type CustomErr struct {
 	Message string           `json:"message"` // flat envelope: {"message": "..."}
 	Errors  []CustomErrField `json:"errors"`
 }
 
 // Error renders the vendor detail as one line: the flat message first (when
-// present), then each fielded entry. A CustomErr with neither set renders ""
-// — the doRequest caller only joins non-empty strings.
+// present), then each fielded entry. It is "" when neither is set.
 func (c CustomErr) Error() string {
 	msgs := make([]string, 0, len(c.Errors)+1)
 	if c.Message != "" {
@@ -295,15 +296,13 @@ func (h *SendGridClient) GetPendingTeammates(ctx context.Context, pToken *pagina
 }
 
 // GetScopes returns the permission scopes assigned to the authenticating API
-// key. The vendor shape is a single page {"scopes": [string]} with no
-// pagination token (verified against the Twilio SendGrid docs), so no token
-// is returned.
+// key. The response is a single unpaginated {"scopes": [string]} object.
 // https://www.twilio.com/docs/sendgrid/api-reference/api-key-permissions/retrieve-a-list-of-scopes-for-which-this-user-has-access
 func (h *SendGridClient) GetScopes(ctx context.Context) ([]string, error) {
 	var res models.ScopesResponse
 	err := h.doRequest(ctx, http.MethodGet, h.getUrl(ScopesEndpoint), &res, nil)
 	if err != nil {
-		return nil, fmt.Errorf("baton-sendgrid: failed to get scopes: %w", err)
+		return nil, fmt.Errorf("failed to get scopes: %w", err)
 	}
 	return res.Scopes, nil
 }
@@ -487,42 +486,25 @@ func (h *SendGridClient) doRequest(
 		return err
 	}
 
-	// Read the body exactly once. uhttp.BaseHttpClient.Do already drains the
-	// body and re-buffers it into a re-readable NopCloser before returning,
-	// so a single ReadAll here is safe on every status (probed:
-	// baton-sdk v0.42.7 pkg/uhttp/wrapper.go:747-844). No DoOption is passed
-	// to Do: WithResponse would decode the body into res on EVERY status,
-	// including error statuses, and its decode failure on a non-2xx is
-	// stripped by withoutDecodeErrors — both of which AC5 forbids.
+	// uhttp.BaseHttpClient.Do re-buffers the body, so it can be read here on
+	// every status. No DoOption is passed: WithResponse would decode error
+	// bodies into res and drop decode errors on non-2xx responses.
 	respBody, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
-		return errors.Join(err, fmt.Errorf("baton-sendgrid: reading response body: %w", readErr))
+		return errors.Join(err, fmt.Errorf("reading response body: %w", readErr))
 	}
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if res != nil && len(respBody) == 0 {
-			// Behavior restoration, not a new failure mode: the replaced
-			// uhttp.WithJSONResponse path (baton-sdk v0.42.7
-			// pkg/uhttp/wrapper.go:228-243) json.Unmarshals the body whenever
-			// the decode target is non-nil, so an EMPTY body errored loudly
-			// ("unexpected end of JSON input"). Skipping decode would zero
-			// out GetSpecificTeammate/GetTeammates/GetScopes and let C1
-			// bucket real grants as deleted.
-			return errors.Join(err, errors.New("baton-sendgrid: empty response body where JSON was expected"))
+			// An empty body where JSON is expected is an error, never an
+			// empty result that would read as "no teammates" or "no scopes".
+			return errors.Join(err, errors.New("empty response body where JSON was expected"))
 		}
-		// Nil-target contract restored: callers that pass res == nil (DeleteTeammate,
-		// DeletePendingTeammate, CreateSubuser, DeleteSubuser, SetSubuserDisabled,
-		// SetTeammateScopes) must skip decoding entirely, exactly as the replaced
-		// uhttp.WithJSONResponse path did (baton-sdk v0.42.7 pkg/uhttp/wrapper.go
-		// WithResponse is only supplied when a target exists). Unmarshaling into a
-		// nil target fails on any body — InvalidUnmarshalError on non-empty,
-		// "unexpected end of JSON input" on empty — which broke every 2xx for
-		// those fire-and-forget calls.
+		// Callers that expect no response body pass a nil res; decoding into
+		// nil fails on any body, so it is skipped.
 		if res != nil {
 			if unmarshalErr := json.Unmarshal(respBody, res); unmarshalErr != nil {
-				// A 2xx with an undecodable body is a wrapped error, never a
-				// silent empty result.
-				return errors.Join(err, fmt.Errorf("baton-sendgrid: decoding response into %T: %w", res, unmarshalErr))
+				return errors.Join(err, fmt.Errorf("decoding response into %T: %w", res, unmarshalErr))
 			}
 		}
 		if err != nil {
@@ -531,20 +513,15 @@ func (h *SendGridClient) doRequest(
 		return nil
 	}
 
-	// Pinned truth (probed against baton-sdk v0.42.7, pkg/uhttp/wrapper.go
-	// GrpcCodeFromHTTPStatus, lines 502-529): 429, 502, 503 and 504 map to
-	// codes.Unavailable (lines 508-509), and every other 5xx maps to
-	// codes.Unavailable via the 500-599 range (lines 522-523). The uhttp
-	// error carried in err already carries the right gRPC code for this HTTP
-	// status — JOIN the vendor body's detail onto it, never replace it, so
-	// callers can keep checking status.Code(err).
+	// err already carries the gRPC code uhttp maps from the HTTP status
+	// (uhttp.GrpcCodeFromHTTPStatus): join the vendor detail onto it rather
+	// than replacing it, so callers can check status.Code(err). An unparseable
+	// error body only loses the detail.
 	var cErr CustomErr
-	// An unparseable error body is tolerated: we fail open on DETAIL, never
-	// on the error itself.
 	_ = json.Unmarshal(respBody, &cErr)
 	errOut := err
 	if s := cErr.Error(); s != "" {
-		errOut = errors.Join(err, fmt.Errorf("baton-sendgrid: %s", s))
+		errOut = errors.Join(err, errors.New(s))
 	}
 	return errOut
 }
