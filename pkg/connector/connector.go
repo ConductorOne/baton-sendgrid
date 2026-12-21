@@ -33,6 +33,7 @@ var DefaultTeammateScopes = []string{"user.profile.read"}
 
 type SendGridClient interface {
 	InviteTeammate(ctx context.Context, email string, scopes []string, isAdmin bool) (*models.TeammateInvitation, error)
+	CreateSSOTeammate(ctx context.Context, teammate models.SSOTeammateCreate) (*models.SSOTeammate, error)
 
 	GetSpecificTeammate(ctx context.Context, username client.Username, onBehalfOf client.OnBehalfOf) (*models.TeammateScope, error)
 	// GetSpecificTeammateNoCache bypasses the http cache; required for reads
@@ -66,6 +67,7 @@ func (d *Connector) ResourceSyncers(ctx context.Context) []connectorbuilder.Reso
 	return []connectorbuilder.ResourceSyncerV2{
 		newTeammateBuilder(d.client, d.skipScopeResourceType),
 		newTeammateInvitationBuilder(d.client),
+		newSSOTeammateInvitationBuilder(d.client),
 		newScopeBuilder(d.client),
 		newSubuserBuilder(d.client, d.ignoreSubusers),
 	}
@@ -114,6 +116,39 @@ func (d *Connector) Metadata(ctx context.Context) (*v2.ConnectorMetadata, error)
 					},
 					Placeholder: "mail.send",
 					Order:       3,
+				},
+				firstNameKey: {
+					DisplayName: "First Name",
+					Required:    false,
+					Description: "First name of the teammate. Required when creating an SSO Teammate Invitation (sso_teammate_invitation); " +
+						"ignored for email invitations (teammate_invitation).",
+					Field: &v2.ConnectorAccountCreationSchema_Field_StringField{
+						StringField: &v2.ConnectorAccountCreationSchema_StringField{},
+					},
+					Placeholder: "Jane",
+					Order:       4,
+				},
+				lastNameKey: {
+					DisplayName: "Last Name",
+					Required:    false,
+					Description: "Last name of the teammate. Required when creating an SSO Teammate Invitation (sso_teammate_invitation); " +
+						"ignored for email invitations (teammate_invitation).",
+					Field: &v2.ConnectorAccountCreationSchema_Field_StringField{
+						StringField: &v2.ConnectorAccountCreationSchema_StringField{},
+					},
+					Placeholder: "Doe",
+					Order:       5,
+				},
+				personaKey: {
+					DisplayName: "Persona",
+					Required:    false,
+					Description: "SendGrid persona for an SSO Teammate Invitation (sso_teammate_invitation): accountant, developer, marketer or observer. " +
+						"Ignored for email invitations and when is_admin is true; scopes are ignored when a persona is set.",
+					Field: &v2.ConnectorAccountCreationSchema_Field_StringField{
+						StringField: &v2.ConnectorAccountCreationSchema_StringField{},
+					},
+					Placeholder: "developer",
+					Order:       6,
 				},
 			},
 		},
