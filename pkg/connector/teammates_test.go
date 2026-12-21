@@ -468,7 +468,7 @@ func TestTeammateBuilder_Grants_EmitsEveryReportedScope(t *testing.T) {
 	require.NoError(t, err)
 
 	tb := newTeammateBuilder(client, false)
-	grants, results, err := tb.Grants(ctx, resource, rs.SyncOpAttrs{PageToken: pagination.Token{}})
+	grants, _, err := tb.Grants(ctx, resource, rs.SyncOpAttrs{PageToken: pagination.Token{}})
 	require.NoError(t, err)
 
 	require.Len(t, grants, len(reported), "one grant per reported scope")
@@ -483,17 +483,6 @@ func TestTeammateBuilder_Grants_EmitsEveryReportedScope(t *testing.T) {
 		require.Contains(t, emitted, scope, "scope %s must be emitted as a grant", scope)
 	}
 	require.Contains(t, emitted, "email_testing", "scope absent from both the floor and the live list must still be emitted (AC1)")
-
-	// InsertResourceGrants must arrive as a RESPONSE-level annotation on the
-	// SyncOpResults returned by Grants: the syncer only inspects
-	// resp.GetAnnotations() (baton-sdk pkg/sync/syncer.go:2687-2688), and
-	// grant-discovered resources are inserted only when the response carries
-	// it. Per-grant annotations are inert for insertion and would leave the
-	// scope resource dangling (ingest invariant I3, ingest_invariants.go:1113).
-	require.NotNil(t, results)
-	respAnnos := results.Annotations
-	require.True(t, respAnnos.Contains(&v2.InsertResourceGrants{}),
-		"Grants response must carry InsertResourceGrants so grant-discovered scope resources are inserted")
 
 	for _, e := range logs.entries {
 		require.NotEqual(t, "baton-sendgrid: skipping unknown scope", e.message, "the old drop path must never fire (AC7)")

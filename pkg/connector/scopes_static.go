@@ -6,14 +6,15 @@ import (
 
 type Scope string
 
-// SendGridScopes is the additive compatibility floor for the scope resource
-// catalog. GET /v3/scopes returns only the scopes assigned to the
-// authenticating key, so on a restricted key a live-only catalog would
-// mass-remove today's resources (forbidden: BUGBOT B-series). billing.* is
-// granted on teammates yet absent from GET /v3/scopes, so no fixed list may
-// govern grant emission (CXH-2196): this floor only guarantees the catalog
-// never shrinks. scopeBuilder.List emits the sorted union of this floor with
-// the live GET /v3/scopes response.
+// SendGridScopes is the compatibility floor for the scope resource catalog.
+// GET /v3/scopes returns only the scopes assigned to the authenticating key,
+// so on a restricted key a live-only catalog would mass-remove today's
+// resources (forbidden: BUGBOT B-series). billing.* is granted on teammates
+// yet absent from GET /v3/scopes, so no fixed list may govern grant emission
+// (CXH-2196). This floor is the only part of the catalog guaranteed across
+// keys: scopeBuilder.List emits the sorted union of this floor, the live
+// GET /v3/scopes response and the scopes granted to synced teammates, and the
+// last two depend on the key and the account.
 var SendGridScopes = map[Scope]struct{}{
 	"access_settings.activity.read":             {},
 	"access_settings.whitelist.create":          {},
@@ -218,7 +219,9 @@ var SendGridScopes = map[Scope]struct{}{
 // flags SendGrid reports in a teammate's scopes array that are not grantable
 // permissions. CXH-2196 AC2: excluding them is an explicit documented rule,
 // not a silent fallthrough. Every other string — including scopes absent
-// from both this floor and GET /v3/scopes — is emitted as a grant.
+// from both this floor and GET /v3/scopes — is emitted as a grant, and
+// scopeBuilder.List adds it to the catalog. The same rule keeps these flags
+// out of the catalog when GET /v3/scopes returns them.
 var teammateNonGrantScopes = map[Scope]struct{}{
 	"2fa_exempt":                   {},
 	"2fa_required":                 {},

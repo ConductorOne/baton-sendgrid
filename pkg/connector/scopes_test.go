@@ -9,6 +9,7 @@ import (
 	"github.com/conductorone/baton-sendgrid/pkg/connector/models"
 
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
+	"github.com/conductorone/baton-sdk/pkg/pagination"
 	rs "github.com/conductorone/baton-sdk/pkg/types/resource"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -101,7 +102,7 @@ func TestScopeBuilder_Grant_ConsecutiveGrantsDoNotOverwriteEachOther(t *testing.
 	ctx := context.Background()
 	client := &scopeStateFake{live: []string{"alerts.read", "mail.send"}}
 	principal := teammatePrincipal(t)
-	sb := newScopeBuilder(client)
+	sb := newScopeBuilder(client, false)
 
 	_, _, err := sb.Grant(ctx, principal, scopeEntitlementFor(t, "api_keys.read"))
 	require.NoError(t, err)
@@ -120,7 +121,7 @@ func TestScopeBuilder_Revoke_ReadsLiveScopes(t *testing.T) {
 	ctx := context.Background()
 	client := &scopeStateFake{live: []string{"alerts.read", "mail.send"}}
 	principal := teammatePrincipal(t)
-	sb := newScopeBuilder(client)
+	sb := newScopeBuilder(client, false)
 
 	_, _, err := sb.Grant(ctx, principal, scopeEntitlementFor(t, "api_keys.read"))
 	require.NoError(t, err)
@@ -142,7 +143,7 @@ func TestScopeBuilder_Grant_AlreadyGrantedUsesLiveScopes(t *testing.T) {
 	ctx := context.Background()
 	client := &scopeStateFake{live: []string{"alerts.read"}}
 	principal := teammatePrincipal(t)
-	sb := newScopeBuilder(client)
+	sb := newScopeBuilder(client, false)
 
 	_, _, err := sb.Grant(ctx, principal, scopeEntitlementFor(t, "api_keys.read"))
 	require.NoError(t, err)
@@ -165,7 +166,7 @@ func TestScopeBuilder_List_UnionFloorAndLive(t *testing.T) {
 		scopes: []string{"mail.send", "sso.settings.read", "alerts.read"}, // alerts.read is in the floor too
 	}
 
-	sb := newScopeBuilder(client)
+	sb := newScopeBuilder(client, false)
 	rv, results, err := sb.List(context.Background(), nil, rs.SyncOpAttrs{})
 	require.NoError(t, err)
 	require.NotNil(t, results)
@@ -214,7 +215,7 @@ func TestScopeBuilder_List_ExcludesNonGrantFlagsFromLiveCatalog(t *testing.T) {
 		scopes: append([]string{"mail.send", "sso.settings.read"}, flags...),
 	}
 
-	sb := newScopeBuilder(client)
+	sb := newScopeBuilder(client, false)
 	rv, _, err := sb.List(context.Background(), nil, rs.SyncOpAttrs{})
 	require.NoError(t, err)
 
@@ -236,11 +237,191 @@ func TestScopeBuilder_List_GetScopesErrorPropagates(t *testing.T) {
 		scopesErr: status.Error(codes.Unavailable, "v3/scopes is down"),
 	}
 
-	sb := newScopeBuilder(client)
+	sb := newScopeBuilder(client, false)
 	rv, _, err := sb.List(context.Background(), nil, rs.SyncOpAttrs{})
 
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "baton-sendgrid: failed to get scope catalog")
 	require.ErrorIs(t, err, client.scopesErr, "GetScopes error must be wrapped with %w, not replaced")
 	require.Empty(t, rv)
+}
+
+// catalogFake reports per-teammate scopes, keyed by on-behalf-of and username,
+// so scope catalog tests can model parent and sub-account teammates holding
+// different scopes.
+type catalogFake struct {
+	fakeSendGridClient
+
+	// teammateScopesBy maps catalogKey(onBehalfOf, username) to the scopes
+	// GetSpecificTeammate reports; a missing key is a 404.
+	teammateScopesBy map[string][]string
+	// listErrBy fails GetTeammates for the given on-behalf-of value.
+	listErrBy map[string]error
+	// detailErr fails every GetSpecificTeammate call.
+	detailErr error
+
+	detailCalls []string
+}
+
+func catalogKey(onBehalfOf sgclient.OnBehalfOf, username string) string {
+	return string(onBehalfOf) + "/" + username
+}
+
+func (f *catalogFake) GetTeammates(ctx context.Context, pToken *pagination.Token, onBehalfOf sgclient.OnBehalfOf) ([]*models.Teammate, string, error) {
+	if err := f.listErrBy[string(onBehalfOf)]; err != nil {
+		return nil, "", err
+	}
+	return f.fakeSendGridClient.GetTeammates(ctx, pToken, onBehalfOf)
+}
+
+func (f *catalogFake) GetSpecificTeammate(_ context.Context, username sgclient.Username, onBehalfOf sgclient.OnBehalfOf) (*models.TeammateScope, error) {
+	f.detailCalls = append(f.detailCalls, catalogKey(onBehalfOf, string(username)))
+	if f.detailErr != nil {
+		return nil, f.detailErr
+	}
+	scopes, ok := f.teammateScopesBy[catalogKey(onBehalfOf, string(username))]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "teammate does not exist")
+	}
+	return &models.TeammateScope{
+		Teammate: models.Teammate{Username: string(username)},
+		Scopes:   scopes,
+	}, nil
+}
+
+// newCatalogFake models a parent admin and a sub-account-only teammate, each
+// holding a scope absent from both the static floor and GET /v3/scopes. The
+// parent admin is also listed under the subuser, as SendGrid does for global
+// admins.
+func newCatalogFake() *catalogFake {
+	admin := &models.Teammate{Username: "admin-1", Email: "admin-1@example.com", IsAdmin: true}
+	local := &models.Teammate{Username: "local-1", Email: "local-1@example.com"}
+	return &catalogFake{
+		fakeSendGridClient: fakeSendGridClient{
+			globalTeammates: []*models.Teammate{admin},
+			subusers:        []models.Subuser{{Id: 1, Username: "sub1", Email: "sub1@example.com"}},
+			subuserTeammates: map[string][]*models.Teammate{
+				"sub1": {admin, local},
+			},
+			scopes: []string{"mail.send", "zz.live.only.read"},
+		},
+		teammateScopesBy: map[string][]string{
+			catalogKey("", "admin-1"):     {"billing.read", "mail.send", "zz.offcatalog.parent.read", "2fa_exempt", "ui.provision"},
+			catalogKey("sub1", "admin-1"): {"billing.read", "mail.send", "zz.offcatalog.parent.read"},
+			catalogKey("sub1", "local-1"): {"mail.send", "zz.offcatalog.sub.read", "sender_verification_legacy"},
+		},
+	}
+}
+
+func listScopeCatalog(t *testing.T, sb *scopeBuilder) map[string]struct{} {
+	t.Helper()
+
+	rv, results, err := sb.List(context.Background(), nil, rs.SyncOpAttrs{})
+	require.NoError(t, err)
+	require.NotNil(t, results)
+	require.Empty(t, results.NextPageToken)
+
+	got := make(map[string]struct{}, len(rv))
+	for _, r := range rv {
+		got[r.Id.Resource] = struct{}{}
+	}
+	return got
+}
+
+// TestScopeBuilder_List_AddsScopesGrantedToTeammates proves a scope granted to
+// a parent or sub-account teammate is in the catalog even when it is absent
+// from the static floor and GET /v3/scopes, so its grant resolves to an
+// "assigned" entitlement. Non-grantable flags on teammates stay out.
+func TestScopeBuilder_List_AddsScopesGrantedToTeammates(t *testing.T) {
+	client := newCatalogFake()
+
+	got := listScopeCatalog(t, newScopeBuilder(client, false))
+
+	require.Contains(t, got, "zz.offcatalog.parent.read", "parent teammate scope outside both catalogs")
+	require.Contains(t, got, "zz.offcatalog.sub.read", "sub-account teammate scope outside both catalogs")
+	require.Contains(t, got, "zz.live.only.read")
+	require.Contains(t, got, "billing.read")
+	for _, flag := range []string{"2fa_exempt", "ui.provision", "sender_verification_legacy"} {
+		require.NotContains(t, got, flag)
+	}
+	require.Len(t, got, len(SendGridScopes)+3, "floor + live-only + two off-catalog scopes")
+
+	// The parent admin is read once at parent scope, never again under the
+	// subuser; the sub-account teammate is read with on-behalf-of, the same
+	// request teammateBuilder.Grants issues for it.
+	require.ElementsMatch(t, []string{catalogKey("", "admin-1"), catalogKey("sub1", "local-1")}, client.detailCalls)
+}
+
+// TestScopeBuilder_List_IgnoreSubusersSkipsSubuserTeammates proves the catalog
+// follows the subuser filter: when subusers are ignored, their teammates are
+// not emitted and their scopes are not read.
+func TestScopeBuilder_List_IgnoreSubusersSkipsSubuserTeammates(t *testing.T) {
+	client := newCatalogFake()
+
+	got := listScopeCatalog(t, newScopeBuilder(client, true))
+
+	require.Contains(t, got, "zz.offcatalog.parent.read")
+	require.NotContains(t, got, "zz.offcatalog.sub.read")
+	require.Equal(t, []string{catalogKey("", "admin-1")}, client.detailCalls)
+}
+
+// TestScopeBuilder_List_SubuserTeammatesForbiddenIsSkipped mirrors
+// teammateBuilder.listSubuserTeammates: a 403 listing a subuser's teammates
+// skips that subuser instead of failing the catalog.
+func TestScopeBuilder_List_SubuserTeammatesForbiddenIsSkipped(t *testing.T) {
+	client := newCatalogFake()
+	client.listErrBy = map[string]error{"sub1": status.Error(codes.PermissionDenied, "403 Forbidden")}
+
+	got := listScopeCatalog(t, newScopeBuilder(client, false))
+
+	require.Contains(t, got, "zz.offcatalog.parent.read")
+	require.NotContains(t, got, "zz.offcatalog.sub.read")
+}
+
+// TestScopeBuilder_List_TeammateReadErrorPropagates proves a failed teammate
+// read fails the catalog rather than silently dropping that teammate's scopes
+// (which would leave its grants without entitlements), and that a 403 on the
+// read is not mistaken for the tolerated 403 on the subuser listing.
+func TestScopeBuilder_List_TeammateReadErrorPropagates(t *testing.T) {
+	for _, code := range []codes.Code{codes.Unavailable, codes.PermissionDenied} {
+		client := newCatalogFake()
+		client.detailErr = status.Error(code, "teammate read failed")
+
+		rv, _, err := newScopeBuilder(client, false).List(context.Background(), nil, rs.SyncOpAttrs{})
+		require.Error(t, err, code.String())
+		require.ErrorIs(t, err, client.detailErr, code.String())
+		require.Empty(t, rv, code.String())
+	}
+
+	// A 403 on a sub-account teammate's read propagates too.
+	readErr := status.Error(codes.PermissionDenied, "403 Forbidden")
+	sub := &subuserReadErrFake{catalogFake: newCatalogFake(), err: readErr}
+	_, _, err := newScopeBuilder(sub, false).List(context.Background(), nil, rs.SyncOpAttrs{})
+	require.ErrorIs(t, err, readErr)
+}
+
+// subuserReadErrFake fails only the sub-account-scoped teammate reads.
+type subuserReadErrFake struct {
+	*catalogFake
+	err error
+}
+
+func (f *subuserReadErrFake) GetSpecificTeammate(ctx context.Context, username sgclient.Username, onBehalfOf sgclient.OnBehalfOf) (*models.TeammateScope, error) {
+	if onBehalfOf != "" {
+		return nil, f.err
+	}
+	return f.catalogFake.GetSpecificTeammate(ctx, username, onBehalfOf)
+}
+
+// TestScopeBuilder_List_TeammateRemovedSinceListingIsSkipped proves a teammate
+// deleted between the listing and its read (404) contributes no scopes and
+// does not fail the catalog.
+func TestScopeBuilder_List_TeammateRemovedSinceListingIsSkipped(t *testing.T) {
+	client := newCatalogFake()
+	delete(client.teammateScopesBy, catalogKey("sub1", "local-1"))
+
+	got := listScopeCatalog(t, newScopeBuilder(client, false))
+
+	require.Contains(t, got, "zz.offcatalog.parent.read")
+	require.NotContains(t, got, "zz.offcatalog.sub.read")
 }

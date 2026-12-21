@@ -67,7 +67,7 @@ func (d *Connector) ResourceSyncers(ctx context.Context) []connectorbuilder.Reso
 	return []connectorbuilder.ResourceSyncerV2{
 		newTeammateBuilder(d.client, d.skipScopeResourceType),
 		newTeammateInvitationBuilder(d.client),
-		newScopeBuilder(d.client),
+		newScopeBuilder(d.client, d.ignoreSubusers),
 		newSubuserBuilder(d.client, d.ignoreSubusers),
 	}
 }
