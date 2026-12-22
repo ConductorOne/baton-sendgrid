@@ -2,6 +2,7 @@ package connector
 
 import (
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
@@ -56,4 +57,30 @@ func TestSync_TeammateListScopesGetEntitlements(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestSync_TransientParentCheckFailureLosesNoTeammate proves a 503 on the
+// parent-scope check of a subuser's second teammate makes the syncer retry
+// the page and both sub-account teammates, with their scope grants, are
+// stored.
+func TestSync_TransientParentCheckFailureLosesNoTeammate(t *testing.T) {
+	api := newOffCatalogSendGrid()
+	api.subTeammates["s1"] = []string{"a1", "p1", "a2"}
+	api.teammateScopes["s1/a2"] = []string{"zz.sub.a2.read"}
+	failed := false
+	api.hook = func(line string) (int, http.Header) {
+		if line == "GET /v3/teammates/a2" && !failed {
+			failed = true
+			return http.StatusServiceUnavailable, nil
+		}
+		return 0, nil
+	}
+
+	res := realSync(t, api, 1, nil)
+	require.NoError(t, res.err)
+	require.True(t, failed)
+	require.ElementsMatch(t, []string{"p1", "a1", "a2"}, res.resourceIDs(teammateResourceType.Id))
+	require.NotNil(t, res.scopeGrant("zz.sub.only.read", "a1"))
+	require.NotNil(t, res.scopeGrant("zz.sub.a2.read", "a2"))
+	require.Empty(t, res.danglingGrants())
 }

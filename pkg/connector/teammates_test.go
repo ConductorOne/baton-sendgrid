@@ -630,3 +630,83 @@ func TestTeammateBuilder_List_ScopeNotSyncedReadsNoScopes(t *testing.T) {
 	require.Empty(t, listedScopes(rv))
 	require.Empty(t, client.detailCalls)
 }
+
+// onePageFake lists every teammate of a subuser on one page and fails the
+// parent-scope check of the usernames in failOnce the first time only.
+type onePageFake struct {
+	fakeSendGridClient
+	failOnce map[string]bool
+	checks   []string
+}
+
+func (f *onePageFake) GetTeammates(_ context.Context, pToken *pagination.Token, onBehalfOf sgclient.OnBehalfOf) ([]*models.Teammate, string, error) {
+	if pToken.Token != "" {
+		return nil, "", nil
+	}
+	list := f.subuserTeammates[string(onBehalfOf)]
+	return list, strconv.Itoa(len(list)), nil
+}
+
+func (f *onePageFake) GetSpecificTeammate(ctx context.Context, username sgclient.Username, onBehalfOf sgclient.OnBehalfOf) (*models.TeammateScope, error) {
+	if onBehalfOf == "" {
+		f.checks = append(f.checks, string(username))
+		if f.failOnce[string(username)] {
+			delete(f.failOnce, string(username))
+			return nil, status.Error(codes.Unavailable, "503 Service Unavailable")
+		}
+	}
+	return f.fakeSendGridClient.GetSpecificTeammate(ctx, username, onBehalfOf)
+}
+
+// TestTeammateBuilder_List_RetriedSubuserPageEmitsTheSameTeammates proves a
+// subuser page that fails on its second teammate's parent-scope check emits
+// both teammates when the syncer calls it again with the same token and
+// session, and that a page run again after it succeeded emits the same
+// teammates without checking them again.
+func TestTeammateBuilder_List_RetriedSubuserPageEmitsTheSameTeammates(t *testing.T) {
+	ctx := context.Background()
+	client := &onePageFake{
+		fakeSendGridClient: fakeSendGridClient{
+			globalTeammates: []*models.Teammate{{Username: "global-admin", Email: "global-admin@example.com"}},
+			subusers:        []models.Subuser{{Id: 1, Username: "sub1", Email: "sub1@example.com"}},
+			subuserTeammates: map[string][]*models.Teammate{"sub1": {
+				{Username: "local-1", Email: "local-1@example.com"},
+				{Username: "global-admin", Email: "global-admin@example.com"},
+				{Username: "local-2", Email: "local-2@example.com"},
+			}},
+		},
+		failOnce: map[string]bool{"local-2": true},
+	}
+	tb := newTeammateBuilder(client, true)
+	sub1, err := rs.NewResourceID(subuserResourceType, 1)
+	require.NoError(t, err)
+	opts := rs.SyncOpAttrs{Session: newFakeSessionStore()}
+
+	_, _, err = tb.List(ctx, sub1, opts)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+
+	emitted := func() []string {
+		rv, results, err := tb.List(ctx, sub1, opts)
+		require.NoError(t, err)
+		require.Equal(t, "3", results.NextPageToken)
+		var ids []string
+		for _, r := range rv {
+			ids = append(ids, r.Id.Resource)
+		}
+		return ids
+	}
+	require.Equal(t, []string{"local-1", "local-2"}, emitted(), "the retried page")
+	require.Equal(t, []string{"local-1", "global-admin", "local-2", "local-2"}, client.checks, "only the failed check is made again")
+
+	require.Equal(t, []string{"local-1", "local-2"}, emitted(), "the page run again")
+	require.Len(t, client.checks, 4, "no check is made again")
+
+	// Under a second subuser the same teammates are covered by sub1.
+	client.subusers = append(client.subusers, models.Subuser{Id: 2, Username: "sub2", Email: "sub2@example.com"})
+	client.subuserTeammates["sub2"] = client.subuserTeammates["sub1"]
+	sub2, err := rs.NewResourceID(subuserResourceType, 2)
+	require.NoError(t, err)
+	rv, _, err := tb.List(ctx, sub2, opts)
+	require.NoError(t, err)
+	require.Empty(t, rv)
+}

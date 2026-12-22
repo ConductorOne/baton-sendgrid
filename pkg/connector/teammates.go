@@ -24,6 +24,9 @@ const (
 
 	subuserUsernameSessionKeyPrefix = "teammate_subuser_username:"
 	teammateCoveredSessionKeyPrefix = "teammate_covered:"
+	// teammateCoveredAtParent is the coverage of a parent-scope teammate; any
+	// other coverage is the ID of the subuser the teammate is emitted under.
+	teammateCoveredAtParent = "parent"
 )
 
 type teammateBuilder struct {
@@ -120,7 +123,7 @@ func (u *teammateBuilder) listSubuserTeammates(ctx context.Context, parentResour
 	var rv []*v2.Resource
 	var usernames []string
 	for _, tm := range teammates {
-		shouldEmit, err := u.shouldEmitTeammate(ctx, opts, tm.Username)
+		shouldEmit, err := u.shouldEmitTeammate(ctx, opts, tm.Username, subuserID)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -184,11 +187,13 @@ func (u *teammateBuilder) getSubuserUsername(ctx context.Context, opts rs.SyncOp
 // subuser), or because it was already emitted under an earlier subuser (a
 // teammate whose subuser_access spans a group of Subusers rather than a
 // single one).
-func (u *teammateBuilder) shouldEmitTeammate(ctx context.Context, opts rs.SyncOpAttrs, username string) (bool, error) {
+func (u *teammateBuilder) shouldEmitTeammate(ctx context.Context, opts rs.SyncOpAttrs, username string, subuserID string) (bool, error) {
+	// The recorded coverage is the decision itself, so a retried or resumed
+	// page emits the same teammates without checking them again.
 	key := teammateCoveredSessionKeyPrefix + username
 	if opts.Session != nil {
-		if _, found, err := opts.Session.Get(ctx, key); err == nil && found {
-			return false, nil
+		if raw, found, err := opts.Session.Get(ctx, key); err == nil && found {
+			return string(raw) == subuserID, nil
 		}
 	}
 
@@ -198,7 +203,11 @@ func (u *teammateBuilder) shouldEmitTeammate(ctx context.Context, opts rs.SyncOp
 	}
 
 	if opts.Session != nil {
-		if err := opts.Session.Set(ctx, key, []byte("1")); err != nil {
+		coverage := subuserID
+		if existsAtParent {
+			coverage = teammateCoveredAtParent
+		}
+		if err := opts.Session.Set(ctx, key, []byte(coverage)); err != nil {
 			return false, fmt.Errorf("baton-sendgrid: failed to record teammate coverage for %s: %w", username, err)
 		}
 	}
