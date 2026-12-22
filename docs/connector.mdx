@@ -28,7 +28,7 @@ New teammates are invited by email with optional scopes and admin permissions:
 
 ### Scopes
 
-Every permission scope SendGrid reports on a synced teammate is synced as a grant on a scope resource. This includes the teammates of subusers unless the **ignore-subusers** option is set. The scope catalog combines a built-in list of SendGrid scopes, the scopes of the API key the connector uses, and the scopes granted to synced teammates. Only the built-in list is the same for every key, so the catalog can change when you switch to a key with different permissions. If SendGrid cannot return the API key's scopes, the sync fails with the error SendGrid reported. SendGrid's non-grantable account and UI state flags (`2fa_exempt`, `2fa_required`, `sender_verification_eligible`, `sender_verification_legacy`, `signup.trigger_confirmation` and `ui.*`) are never synced as scopes or grants.
+Every permission scope SendGrid reports on a synced teammate is synced as a grant on a scope resource. This includes the teammates of subusers unless the **Ignore Subusers** option is set. The scope catalog combines a built-in list of SendGrid scopes, the scopes of the API key the connector uses, and the scopes granted to synced teammates. Only the built-in list is the same for every key, so the catalog can change when you switch to a key with different permissions. If SendGrid cannot return the API key's scopes, the sync fails with the error SendGrid reported. SendGrid's non-grantable account and UI state flags (`2fa_exempt`, `2fa_required`, `sender_verification_eligible`, `sender_verification_legacy`, `signup.trigger_confirmation` and `ui.*`) are never synced as scopes or grants.
 
 ## Gather SendGrid credentials 
 
