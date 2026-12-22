@@ -579,3 +579,188 @@ func TestScopeBuilder_List_TeammateReadErrors(t *testing.T) {
 		}
 	}
 }
+
+// droppingScopeFake keeps each teammate's scopes per on-behalf-of, as SendGrid
+// does. SetTeammateScopes stores the list without the scopes in ignored and
+// still succeeds, which is how SendGrid answers a scope it does not assign to
+// that teammate.
+type droppingScopeFake struct {
+	fakeSendGridClient
+
+	// scopesBy maps catalogKey(onBehalfOf, username) to the teammate's scopes;
+	// a missing key is a 404.
+	scopesBy map[string][]string
+	ignored  map[string]struct{}
+	// readErrAfterWrite fails every read that follows a write.
+	readErrAfterWrite error
+
+	reads  []string
+	writes []string
+}
+
+func (f *droppingScopeFake) GetSpecificTeammateNoCache(_ context.Context, username sgclient.Username, onBehalfOf sgclient.OnBehalfOf) (*models.TeammateScope, error) {
+	key := catalogKey(onBehalfOf, string(username))
+	f.reads = append(f.reads, key)
+	if len(f.writes) > 0 && f.readErrAfterWrite != nil {
+		return nil, f.readErrAfterWrite
+	}
+	scopes, ok := f.scopesBy[key]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "teammate does not exist")
+	}
+	return &models.TeammateScope{
+		Teammate: models.Teammate{Username: string(username)},
+		Scopes:   slices.Clone(scopes),
+	}, nil
+}
+
+func (f *droppingScopeFake) SetTeammateScopes(_ context.Context, username sgclient.Username, scopes []string, _ bool, onBehalfOf sgclient.OnBehalfOf) error {
+	key := catalogKey(onBehalfOf, string(username))
+	f.writes = append(f.writes, key)
+	f.scopesBy[key] = slices.DeleteFunc(slices.Clone(scopes), func(s string) bool {
+		_, drop := f.ignored[s]
+		return drop
+	})
+	return nil
+}
+
+func newDroppingScopeFake(ignored ...string) *droppingScopeFake {
+	f := &droppingScopeFake{
+		scopesBy: map[string][]string{
+			catalogKey("", "alice@example.com"): {"mail.send", "user.profile.read"},
+		},
+		ignored: make(map[string]struct{}),
+	}
+	for _, s := range ignored {
+		f.ignored[s] = struct{}{}
+	}
+	return f
+}
+
+// A scope SendGrid drops from the PATCH while answering 2xx fails the Grant
+// with FailedPrecondition, names the scope and the teammate, and returns no
+// grant.
+func TestScopeBuilder_Grant_IgnoredScopeFailsPrecondition(t *testing.T) {
+	client := newDroppingScopeFake("teammates.read")
+
+	grants, annos, err := newScopeBuilder(client).Grant(context.Background(), teammatePrincipal(t), scopeEntitlementFor(t, "teammates.read"))
+
+	require.Equal(t, codes.FailedPrecondition, status.Code(err), err)
+	require.Contains(t, err.Error(), "SendGrid did not assign scope teammates.read to teammate alice@example.com")
+	require.Contains(t, err.Error(), "only to admins")
+	require.NotContains(t, err.Error(), "\n")
+	require.Equal(t, 1, strings.Count(err.Error(), "baton-sendgrid:"), err.Error())
+	require.Nil(t, grants)
+	require.Nil(t, annos)
+	require.Len(t, client.writes, 1)
+	require.Len(t, client.reads, 2, "one read before the write and one after it")
+	require.ElementsMatch(t, []string{"mail.send", "user.profile.read"}, client.scopesBy[catalogKey("", "alice@example.com")])
+}
+
+// A scope the read after the write shows returns the grant for the requested
+// entitlement.
+func TestScopeBuilder_Grant_AppliedScopeReturnsGrant(t *testing.T) {
+	client := newDroppingScopeFake("teammates.read")
+	principal := teammatePrincipal(t)
+	entitlement := scopeEntitlementFor(t, "sso.settings.read")
+
+	grants, annos, err := newScopeBuilder(client).Grant(context.Background(), principal, entitlement)
+
+	require.NoError(t, err)
+	require.Empty(t, annos)
+	require.Len(t, grants, 1)
+	require.Equal(t, "sso.settings.read", grants[0].GetEntitlement().GetResource().GetId().GetResource())
+	require.Equal(t, principal.GetId().GetResource(), grants[0].GetPrincipal().GetId().GetResource())
+	require.Equal(t, entitlement.GetResource().GetId().GetResource(), grants[0].GetEntitlement().GetResource().GetId().GetResource())
+	require.Len(t, client.writes, 1)
+	require.Len(t, client.reads, 2, "one read before the write and one after it")
+	require.ElementsMatch(t, []string{"mail.send", "user.profile.read", "sso.settings.read"}, client.scopesBy[catalogKey("", "alice@example.com")])
+}
+
+// A failed read after the write fails the Grant with that read's code and one
+// connector prefix, and returns no grant. The scope was written, so a retry
+// finds it held and reports GrantAlreadyExists.
+func TestScopeBuilder_Grant_ReadAfterWriteErrorKeepsCode(t *testing.T) {
+	for _, code := range []codes.Code{
+		codes.Unavailable,
+		codes.DeadlineExceeded,
+		codes.PermissionDenied,
+		codes.NotFound,
+	} {
+		client := newDroppingScopeFake()
+		client.readErrAfterWrite = status.Error(code, "read failed")
+		principal := teammatePrincipal(t)
+		sb := newScopeBuilder(client)
+
+		grants, _, err := sb.Grant(context.Background(), principal, scopeEntitlementFor(t, "mail.batch.read"))
+		require.Equal(t, code, status.Code(err), code.String())
+		require.Equal(t, 1, strings.Count(err.Error(), "baton-sendgrid:"), err.Error())
+		require.Contains(t, err.Error(), "teammate alice@example.com", code.String())
+		require.Nil(t, grants, code.String())
+
+		client.readErrAfterWrite = nil
+		grants, annos, err := sb.Grant(context.Background(), principal, scopeEntitlementFor(t, "mail.batch.read"))
+		require.NoError(t, err, code.String())
+		require.Empty(t, grants, code.String())
+		require.True(t, annos.Contains(&v2.GrantAlreadyExists{}), code.String())
+		require.Len(t, client.writes, 1, code.String())
+	}
+}
+
+// A scope the teammate already holds is reported as GrantAlreadyExists from the
+// first read, with no write and no read after it.
+func TestScopeBuilder_Grant_AlreadyHeldNoWriteNoExtraRead(t *testing.T) {
+	client := newDroppingScopeFake()
+
+	grants, annos, err := newScopeBuilder(client).Grant(context.Background(), teammatePrincipal(t), scopeEntitlementFor(t, "mail.send"))
+
+	require.NoError(t, err)
+	require.Empty(t, grants)
+	require.True(t, annos.Contains(&v2.GrantAlreadyExists{}))
+	require.Empty(t, client.writes)
+	require.Len(t, client.reads, 1)
+}
+
+// A sub-account teammate is written and read back under the on-behalf-of that
+// found it, including when the subuser username stored at sync time is stale
+// and the current one is resolved from the subuser ID.
+func TestScopeBuilder_Grant_SubaccountTeammateReadBackOnSameOnBehalfOf(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		storedSubuser string
+		wantReads     []string
+	}{
+		{"current subuser username", "sub1", []string{catalogKey("sub1", "local-1"), catalogKey("sub1", "local-1")}},
+		{"stale subuser username", "sub1-renamed-since", []string{catalogKey("sub1-renamed-since", "local-1"), catalogKey("sub1", "local-1"), catalogKey("sub1", "local-1")}},
+	} {
+		for _, ignored := range []bool{false, true} {
+			client := newDroppingScopeFake()
+			client.subusers = []models.Subuser{{Id: 1, Username: "sub1", Email: "sub1@example.com"}}
+			client.scopesBy[catalogKey("sub1", "local-1")] = []string{"user.profile.read"}
+			if ignored {
+				client.ignored["teammates.read"] = struct{}{}
+			}
+			sub1ResourceID, err := rs.NewResourceID(subuserResourceType, 1)
+			require.NoError(t, err)
+			principal, err := teammateResource(&models.Teammate{Username: "local-1", Email: "local-1@example.com"}, sub1ResourceID, c.storedSubuser)
+			require.NoError(t, err)
+			scope := "mail.send"
+			if ignored {
+				scope = "teammates.read"
+			}
+
+			grants, _, err := newScopeBuilder(client).Grant(context.Background(), principal, scopeEntitlementFor(t, scope))
+
+			if ignored {
+				require.Equal(t, codes.FailedPrecondition, status.Code(err), c.name)
+				require.Nil(t, grants, c.name)
+			} else {
+				require.NoError(t, err, c.name)
+				require.Len(t, grants, 1, c.name)
+			}
+			require.Equal(t, []string{catalogKey("sub1", "local-1")}, client.writes, c.name)
+			require.Equal(t, c.wantReads, client.reads, c.name)
+			require.Equal(t, []string{"mail.send", "user.profile.read"}, client.scopesBy[catalogKey("", "alice@example.com")], "the parent teammate is untouched")
+		}
+	}
+}

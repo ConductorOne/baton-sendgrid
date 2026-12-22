@@ -177,6 +177,21 @@ func (r *scopeBuilder) Grant(ctx context.Context, principal *v2.Resource, entitl
 		return nil, nil, err
 	}
 
+	// SendGrid answers the PATCH with a 2xx even when it drops a scope it does
+	// not assign to this teammate, so only a read after the write confirms it.
+	updated, err := r.client.GetSpecificTeammateNoCache(ctx, sgclient.Username(principalUsername), sgclient.OnBehalfOf(onBehalfOf))
+	if err != nil {
+		return nil, nil, fmt.Errorf("baton-sendgrid: failed to read scopes of teammate %s after granting %s: %w", principalUsername, scopeId, err)
+	}
+	if !slices.Contains(updated.Scopes, scopeId) {
+		return nil, nil, status.Errorf(
+			codes.FailedPrecondition,
+			"baton-sendgrid: SendGrid did not assign scope %s to teammate %s; some scopes are given only to admins",
+			scopeId,
+			principalUsername,
+		)
+	}
+
 	scopeRs, err := scopeResource(Scope(scopeId))
 	if err != nil {
 		return nil, nil, err
