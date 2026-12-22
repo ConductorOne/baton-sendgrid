@@ -54,17 +54,9 @@ const (
 // Session namespaces the scope catalog walk shares across its List pages.
 const (
 	scopeSessionParentPrefix   = "scope_catalog_parent:"   // username -> parent-scope teammate
-	scopeSessionReadPrefix     = "scope_catalog_read:"     // username -> a sub-account read succeeded
-	scopeSessionUnreadPrefix   = "scope_catalog_unread:"   // username -> first failed sub-account read
+	scopeSessionReadPrefix     = "scope_catalog_read:"     // username -> subuser it was read under
 	scopeSessionSubusersPrefix = "scope_catalog_subusers:" // subuser page offset -> subuser usernames
 )
-
-// scopeReadFailure is a failed sub-account teammate read, kept with its gRPC
-// code until the walk ends.
-type scopeReadFailure struct {
-	Code    uint32 `json:"code"`
-	Message string `json:"message"`
-}
 
 // List emits the scope catalog: the static floor, the live GET /v3/scopes
 // response, and every scope currently granted to a synced teammate. The last
@@ -104,11 +96,6 @@ func (r *scopeBuilder) List(ctx context.Context, _ *v2.ResourceId, opts rs.SyncO
 	}
 	if err != nil {
 		return nil, nil, err
-	}
-	if state != nil && bag.Current() == nil && (state.ResourceTypeID == scopePhaseSubusers || state.ResourceTypeID == scopePhaseSubuserTeammates) {
-		if err := unreadSubuserTeammateErr(ctx, opts.Session); err != nil {
-			return nil, nil, err
-		}
 	}
 
 	rv := make([]*v2.Resource, 0, len(scopes))
@@ -172,7 +159,7 @@ func (r *scopeBuilder) listParentTeammateScopes(ctx context.Context, bag *pagina
 		parents[tm.Username] = true
 		scopes, err := r.teammateScopes(ctx, tm.Username, "")
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("baton-sendgrid: failed to get teammate %s for scope catalog: %w", tm.Username, err)
 		}
 		addOffFloorScopes(observed, scopes)
 	}
@@ -288,13 +275,12 @@ func (r *scopeBuilder) listSubuserTeammateScopes(ctx context.Context, bag *pagin
 	return r.logOffFloorScopes(ctx, observed), nil
 }
 
-// readSubuserTeammates reads the sub-account-only teammates of one page. Such
-// a teammate is read under every subuser that lists it, so the catalog does
-// not depend on which subuser emits it. The teammate builder reads it under
-// only one of them, so a failed read is recorded and is an error only when no
-// read of that teammate succeeded by the end of the walk.
+// readSubuserTeammates reads the sub-account-only teammates of one page, each
+// once, under the first subuser that lists it, as teammateBuilder emits it
+// there. The reads are recorded only after all of them succeed, so a retried
+// page reads them again; a teammate recorded under this subuser is read again
+// too, so running a page twice returns the same scopes.
 func (r *scopeBuilder) readSubuserTeammates(ctx context.Context, ss sessions.SessionStore, subuser string, teammates []*models.Teammate) (map[Scope]struct{}, error) {
-	l := ctxzap.Extract(ctx)
 	observed := make(map[Scope]struct{})
 	if len(teammates) == 0 {
 		return observed, nil
@@ -310,23 +296,30 @@ func (r *scopeBuilder) readSubuserTeammates(ctx context.Context, ss sessions.Ses
 	if err != nil {
 		return nil, fmt.Errorf("baton-sendgrid: failed to look up parent-scope teammates: %w", err)
 	}
+	readUnder, err := session.GetManyJSON[string](ctx, ss, usernames, sessions.WithPrefix(scopeSessionReadPrefix))
+	if err != nil {
+		return nil, fmt.Errorf("baton-sendgrid: failed to look up subuser teammate reads: %w", err)
+	}
 
-	read := make(map[string]bool)
-	failed := make(map[string]scopeReadFailure)
+	read := make(map[string]string)
 	obo := sgclient.OnBehalfOf(subuser)
 	for _, tm := range teammates {
 		if parents[tm.Username] {
 			continue
 		}
-		scopes, err := r.teammateScopes(ctx, tm.Username, obo)
-		if err != nil {
-			if _, seen := failed[tm.Username]; !seen {
-				failed[tm.Username] = scopeReadFailure{Code: uint32(status.Code(err)), Message: err.Error()}
-			}
-			l.Debug("baton-sendgrid: failed to read subuser teammate scopes", zap.String("subuser_username", subuser), zap.String("username", tm.Username), zap.Error(err))
+		if _, ok := read[tm.Username]; ok {
 			continue
 		}
-		read[tm.Username] = true
+		if under, ok := readUnder[tm.Username]; ok && under != subuser {
+			continue
+		}
+		// Any error but NotFound fails this page with its gRPC code; the syncer
+		// retries the page on a transient one.
+		scopes, err := r.teammateScopes(ctx, tm.Username, obo)
+		if err != nil {
+			return nil, fmt.Errorf("baton-sendgrid: failed to get teammate %s of subuser %s for scope catalog: %w", tm.Username, subuser, err)
+		}
+		read[tm.Username] = subuser
 		addOffFloorScopes(observed, scopes)
 	}
 
@@ -335,46 +328,7 @@ func (r *scopeBuilder) readSubuserTeammates(ctx context.Context, ss sessions.Ses
 			return nil, fmt.Errorf("baton-sendgrid: failed to record subuser teammate reads: %w", err)
 		}
 	}
-	if len(failed) > 0 {
-		// Keep the first failure recorded for each teammate.
-		keys := slices.Sorted(maps.Keys(failed))
-		earlier, err := session.GetManyJSON[scopeReadFailure](ctx, ss, keys, sessions.WithPrefix(scopeSessionUnreadPrefix))
-		if err != nil {
-			return nil, fmt.Errorf("baton-sendgrid: failed to look up subuser teammate read failures: %w", err)
-		}
-		for username := range earlier {
-			delete(failed, username)
-		}
-		if err := session.SetManyJSON(ctx, ss, failed, sessions.WithPrefix(scopeSessionUnreadPrefix)); err != nil {
-			return nil, fmt.Errorf("baton-sendgrid: failed to record subuser teammate read failures: %w", err)
-		}
-	}
 	return observed, nil
-}
-
-// unreadSubuserTeammateErr runs once, when the walk ends: it returns the first
-// recorded read failure, by username, of a teammate no read succeeded for.
-func unreadSubuserTeammateErr(ctx context.Context, ss sessions.SessionStore) error {
-	failures, err := session.GetAllJSON[scopeReadFailure](ctx, ss, sessions.WithPrefix(scopeSessionUnreadPrefix))
-	if err != nil {
-		return fmt.Errorf("baton-sendgrid: failed to look up subuser teammate read failures: %w", err)
-	}
-	if len(failures) == 0 {
-		return nil
-	}
-
-	usernames := slices.Sorted(maps.Keys(failures))
-	read, err := session.GetManyJSON[bool](ctx, ss, usernames, sessions.WithPrefix(scopeSessionReadPrefix))
-	if err != nil {
-		return fmt.Errorf("baton-sendgrid: failed to look up subuser teammate reads: %w", err)
-	}
-	for _, username := range usernames {
-		if !read[username] {
-			f := failures[username]
-			return status.Error(codes.Code(f.Code), f.Message)
-		}
-	}
-	return nil
 }
 
 // subuserPage returns the subuser usernames listSubuserPage recorded for a
@@ -456,14 +410,14 @@ func sortedScopes(set map[Scope]struct{}) []Scope {
 
 // teammateScopes returns the scopes SendGrid reports for a teammate. A
 // teammate removed since it was listed has no grants, so NotFound yields no
-// scopes rather than an error.
+// scopes rather than an error. Other errors are returned unwrapped.
 func (r *scopeBuilder) teammateScopes(ctx context.Context, username string, onBehalfOf sgclient.OnBehalfOf) ([]string, error) {
 	tm, err := r.client.GetSpecificTeammate(ctx, sgclient.Username(username), onBehalfOf)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("baton-sendgrid: failed to get teammate %s: %w", username, err)
+		return nil, err
 	}
 	return tm.Scopes, nil
 }

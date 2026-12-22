@@ -490,11 +490,11 @@ func (f *subuserReadErrFake) GetSpecificTeammate(ctx context.Context, username s
 	return f.catalogFake.GetSpecificTeammate(ctx, username, onBehalfOf)
 }
 
-// TestScopeBuilder_List_SubuserTeammateReadFailsUnderOneSubuser proves a
-// sub-account teammate listed under two subusers contributes its scopes when
-// one read fails and the other succeeds, and that the read error is returned
-// only when every read of that teammate fails.
-func TestScopeBuilder_List_SubuserTeammateReadFailsUnderOneSubuser(t *testing.T) {
+// TestScopeBuilder_List_SubuserTeammateReadOnceUnderFirstSubuser proves a
+// sub-account teammate listed under two subusers is read once, under the
+// first, where teammateBuilder emits it, and that a failed read there fails
+// the walk with its code, naming the teammate and the subuser.
+func TestScopeBuilder_List_SubuserTeammateReadOnceUnderFirstSubuser(t *testing.T) {
 	newFake := func(failing ...sgclient.OnBehalfOf) *oboReadErrFake {
 		client := newCatalogFake()
 		local := client.subuserTeammates["sub1"][1]
@@ -508,16 +508,19 @@ func TestScopeBuilder_List_SubuserTeammateReadFailsUnderOneSubuser(t *testing.T)
 		return &oboReadErrFake{catalogFake: client, errs: errs}
 	}
 
-	for _, failing := range []sgclient.OnBehalfOf{"sub1", "sub2"} {
-		got := listScopeCatalog(t, newScopeBuilder(newFake(failing), false, false))
-		require.Contains(t, got, "zz.offcatalog.sub.read", "read failing under %s", failing)
-	}
+	client := newFake()
+	got := listScopeCatalog(t, newScopeBuilder(client, false, false))
+	require.Contains(t, got, "zz.offcatalog.sub.read")
+	require.ElementsMatch(t, []string{catalogKey("", "admin-1"), catalogKey("sub1", "local-1")}, client.detailCalls)
 
-	client := newFake("sub1", "sub2")
-	_, err := drainScopeList(t, newScopeBuilder(client, false, false))
+	// The read under sub2 is never made, so its failure does not matter.
+	got = listScopeCatalog(t, newScopeBuilder(newFake("sub2"), false, false))
+	require.Contains(t, got, "zz.offcatalog.sub.read")
+
+	_, err := drainScopeList(t, newScopeBuilder(newFake("sub1"), false, false))
 	require.Error(t, err)
 	require.Equal(t, codes.Unavailable, status.Code(err))
-	require.Contains(t, err.Error(), "local-1")
+	require.Contains(t, err.Error(), "teammate local-1 of subuser sub1")
 }
 
 // oboReadErrFake fails teammate reads made on behalf of the given subusers.

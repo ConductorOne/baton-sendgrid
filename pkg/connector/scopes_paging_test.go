@@ -11,9 +11,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	sgclient "github.com/conductorone/baton-sendgrid/pkg/connector/client"
 
+	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	rs "github.com/conductorone/baton-sdk/pkg/types/resource"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
@@ -35,6 +37,10 @@ type pagedSendGrid struct {
 	teammateScopes map[string][]string // "on-behalf-of/username" -> scopes; missing is a 404
 	// failStatus answers a logged request line with this status instead.
 	failStatus map[string]int
+	// failOnce answers a logged request line with this status the first time
+	// only, with failHeader set.
+	failOnce   map[string]int
+	failHeader http.Header
 
 	mu       sync.Mutex
 	requests []string
@@ -51,10 +57,18 @@ func (a *pagedSendGrid) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	a.mu.Lock()
 	a.requests = append(a.requests, line)
+	code, failing := a.failStatus[line]
+	if once, ok := a.failOnce[line]; ok {
+		delete(a.failOnce, line)
+		code, failing = once, true
+		for k, v := range a.failHeader {
+			w.Header()[k] = v
+		}
+	}
 	a.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
-	if code, ok := a.failStatus[line]; ok {
+	if failing {
 		w.WriteHeader(code)
 		_, _ = w.Write([]byte(`{"errors":[{"field":null,"message":"failed"}]}`))
 		return
@@ -145,14 +159,37 @@ func newPagedSendGrid() *pagedSendGrid {
 }
 
 type scopeListCall struct {
+	token    string
 	requests []string
 	scopes   []string
 	next     string
+	err      error
+}
+
+type scopeWalkOpts struct {
+	// retries is how many times in a row a failed call is made again with the
+	// same page token, as the syncer does on Unavailable.
+	retries int
+	// repeat makes every successful call a second time with the same page
+	// token and requires the same result.
+	repeat bool
 }
 
 // walkScopeList drives List through a real client against api, as the syncer
 // does, and records the requests and resources of every call.
 func walkScopeList(t *testing.T, api *pagedSendGrid, ignoreSubusers, skipTeammates bool) ([]scopeListCall, error) {
+	t.Helper()
+	return walkScopeListWith(t, api, ignoreSubusers, skipTeammates, scopeWalkOpts{})
+}
+
+func walkScopeListWith(t *testing.T, api *pagedSendGrid, ignoreSubusers, skipTeammates bool, opts scopeWalkOpts) ([]scopeListCall, error) {
+	t.Helper()
+
+	ctx, client := newPagedClient(t, api)
+	return walkScopeBuilder(t, ctx, api, newScopeBuilder(client, ignoreSubusers, skipTeammates), opts)
+}
+
+func newPagedClient(t *testing.T, api *pagedSendGrid) (context.Context, *sgclient.SendGridClient) {
 	t.Helper()
 
 	srv := httptest.NewServer(api)
@@ -160,22 +197,46 @@ func walkScopeList(t *testing.T, api *pagedSendGrid, ignoreSubusers, skipTeammat
 	ctx := ctxzap.ToContext(context.Background(), zap.NewNop())
 	client, err := sgclient.NewClient(ctx, srv.URL, "test-api-key")
 	require.NoError(t, err)
-	sb := newScopeBuilder(client, ignoreSubusers, skipTeammates)
+	return ctx, client
+}
+
+func walkScopeBuilder(t *testing.T, ctx context.Context, api *pagedSendGrid, sb *scopeBuilder, opts scopeWalkOpts) ([]scopeListCall, error) {
+	t.Helper()
 
 	session := newFakeSessionStore()
-	var calls []scopeListCall
-	token := ""
-	for range 100 {
+	list := func(token string) scopeListCall {
 		rv, results, err := sb.List(ctx, nil, rs.SyncOpAttrs{PageToken: pagination.Token{Token: token}, Session: session})
-		call := scopeListCall{requests: api.drainRequests()}
+		call := scopeListCall{token: token, requests: api.drainRequests(), err: err}
 		if err != nil {
-			return append(calls, call), err
+			return call
 		}
 		for _, r := range rv {
 			call.scopes = append(call.scopes, r.Id.Resource)
 		}
 		call.next = results.NextPageToken
+		return call
+	}
+
+	var calls []scopeListCall
+	token := ""
+	failures := 0
+	for range 100 {
+		call := list(token)
 		calls = append(calls, call)
+		if call.err != nil {
+			if failures == opts.retries {
+				return calls, call.err
+			}
+			failures++
+			continue
+		}
+		failures = 0
+		if opts.repeat {
+			again := list(token)
+			require.NoError(t, again.err, "repeated call with token %q", token)
+			require.Equal(t, call.scopes, again.scopes, "repeated call with token %q", token)
+			require.Equal(t, call.next, again.next, "repeated call with token %q", token)
+		}
 		if call.next == "" {
 			return calls, nil
 		}
@@ -184,6 +245,17 @@ func walkScopeList(t *testing.T, api *pagedSendGrid, ignoreSubusers, skipTeammat
 	}
 	t.Fatal("scopeBuilder.List did not terminate within 100 pages")
 	return nil, nil
+}
+
+// walkCatalog returns every scope a walk emitted.
+func walkCatalog(calls []scopeListCall) map[string]struct{} {
+	catalog := make(map[string]struct{})
+	for _, c := range calls {
+		for _, s := range c.scopes {
+			catalog[s] = struct{}{}
+		}
+	}
+	return catalog
 }
 
 func listRequests(requests []string) []string {
@@ -331,4 +403,134 @@ func TestScopeList_LaterPageErrorKeepsCode(t *testing.T) {
 	}
 	require.Contains(t, catalog, "zz.parent.page2.read")
 	require.NotContains(t, catalog, "zz.sub.page2.read", fmt.Sprintf("calls: %+v", calls))
+}
+
+// TestScopeList_TransientTeammateReadFailureRetriesPage proves a 503 or 429 on
+// a sub-account teammate read fails the List call for that page with
+// Unavailable, naming the subuser once and keeping the rate-limit details the
+// syncer waits on, and that calling List again with the same page token
+// completes the walk with the full catalog.
+func TestScopeList_TransientTeammateReadFailureRetriesPage(t *testing.T) {
+	clean, err := walkScopeList(t, newPagedSendGrid(), false, false)
+	require.NoError(t, err)
+	want := walkCatalog(clean)
+
+	reset := strconv.FormatInt(time.Now().Add(time.Minute).Unix(), 10)
+	for _, tc := range []struct {
+		status    int
+		header    http.Header
+		rateLimit bool
+	}{
+		{status: http.StatusServiceUnavailable},
+		{status: http.StatusTooManyRequests, header: http.Header{"X-Ratelimit-Limit": {"600"}, "X-Ratelimit-Remaining": {"0"}, "X-Ratelimit-Reset": {reset}}, rateLimit: true},
+	} {
+		const read = "GET /v3/teammates/a1 obo=s1"
+		api := newPagedSendGrid()
+		api.failOnce = map[string]int{read: tc.status}
+		api.failHeader = tc.header
+
+		calls, err := walkScopeListWith(t, api, false, false, scopeWalkOpts{retries: 1})
+		require.NoError(t, err, tc.status)
+
+		var failed []int
+		for i, c := range calls {
+			if c.err != nil {
+				failed = append(failed, i)
+			}
+		}
+		require.Len(t, failed, 1, tc.status)
+		bad, retried := calls[failed[0]], calls[failed[0]+1]
+		require.Contains(t, bad.requests, read, tc.status)
+		require.Equal(t, codes.Unavailable, status.Code(bad.err), tc.status)
+		require.Equal(t, 1, strings.Count(bad.err.Error(), "subuser s1"), bad.err.Error())
+		require.Equal(t, bad.token, retried.token, "the retry uses the failed page's token")
+		require.Contains(t, retried.requests, read, "the retried page reads the teammate again")
+
+		var rl *v2.RateLimitDescription
+		for _, d := range status.Convert(bad.err).Details() {
+			if v, ok := d.(*v2.RateLimitDescription); ok {
+				rl = v
+			}
+		}
+		if tc.rateLimit {
+			require.NotNil(t, rl, "rate-limit details on the returned error")
+			require.EqualValues(t, 600, rl.GetLimit())
+			require.EqualValues(t, 0, rl.GetRemaining())
+			require.Equal(t, reset, strconv.FormatInt(rl.GetResetAt().AsTime().Unix(), 10))
+		}
+
+		require.Equal(t, want, walkCatalog(calls), tc.status)
+	}
+}
+
+// TestScopeList_RetriedPageRereadsTeammatesReadBeforeTheFailure proves that
+// when one read on a page succeeds and a later one fails, the retried page
+// emits the scopes of both, so none is lost.
+func TestScopeList_RetriedPageRereadsTeammatesReadBeforeTheFailure(t *testing.T) {
+	api := newPagedSendGrid()
+	api.teammateScopes["s3/b2"] = []string{"zz.sub.b2.read"}
+	api.failOnce = map[string]int{"GET /v3/teammates/b3 obo=s3": http.StatusServiceUnavailable}
+
+	calls, err := walkScopeListWith(t, api, false, false, scopeWalkOpts{retries: 1})
+	require.NoError(t, err)
+
+	page := "GET /v3/teammates obo=s3 offset=2"
+	var bad, retried scopeListCall
+	for i, c := range calls {
+		if c.err != nil {
+			bad, retried = c, calls[i+1]
+		}
+	}
+	require.Error(t, bad.err)
+	require.Contains(t, bad.requests, page)
+	require.Contains(t, bad.requests, "GET /v3/teammates/b2 obo=s3", "b2 was read before b3 failed")
+	require.Equal(t, bad.token, retried.token, "the retry uses the failed page's token")
+	require.Contains(t, retried.requests, "GET /v3/teammates/b3 obo=s3")
+	require.Contains(t, retried.scopes, "zz.sub.b2.read", "b2 is read again (from the http cache) on the retried page")
+	require.Contains(t, retried.scopes, "zz.sub.page2.read")
+}
+
+// TestScopeList_PermanentTeammateReadErrorFailsWithItsCode proves a
+// non-transient error on a sub-account teammate read fails the page that
+// read it with the request's code.
+func TestScopeList_PermanentTeammateReadErrorFailsWithItsCode(t *testing.T) {
+	for httpStatus, want := range map[int]codes.Code{
+		http.StatusUnauthorized: codes.Unauthenticated,
+		http.StatusBadRequest:   codes.InvalidArgument,
+		http.StatusForbidden:    codes.PermissionDenied,
+	} {
+		api := newPagedSendGrid()
+		api.failStatus = map[string]int{"GET /v3/teammates/a1 obo=s1": httpStatus}
+		calls, err := walkScopeList(t, api, false, false)
+		require.Error(t, err, httpStatus)
+		require.Equal(t, want, status.Code(err), httpStatus)
+		last := calls[len(calls)-1]
+		require.Contains(t, last.requests, "GET /v3/teammates obo=s1 offset=0", "the page that read a1 fails")
+		require.Contains(t, err.Error(), "teammate a1 of subuser s1")
+	}
+}
+
+// TestScopeList_TeammateUnderTwoSubusersIsReadOnce proves a sub-account
+// teammate listed under two subusers is read only under the first, so a
+// failure under the second is never met, and that running any page twice
+// returns the same scopes.
+func TestScopeList_TeammateUnderTwoSubusersIsReadOnce(t *testing.T) {
+	api := newPagedSendGrid()
+	api.subTeammates["s2"] = []string{"a1"}
+	api.failStatus = map[string]int{"GET /v3/teammates/a1 obo=s2": http.StatusServiceUnavailable}
+
+	calls, err := walkScopeListWith(t, api, false, false, scopeWalkOpts{repeat: true})
+	require.NoError(t, err)
+
+	reads := 0
+	for _, c := range calls {
+		for _, r := range c.requests {
+			if strings.HasPrefix(r, "GET /v3/teammates/a1 ") {
+				require.Equal(t, "GET /v3/teammates/a1 obo=s1", r)
+				reads++
+			}
+		}
+	}
+	require.Equal(t, 1, reads)
+	require.Contains(t, walkCatalog(calls), "zz.dup.read")
 }
