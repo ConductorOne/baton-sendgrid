@@ -212,10 +212,11 @@ var SendGridScopes = map[Scope]struct{}{
 	"whitelabel.update":                         {},
 }
 
-// teammateNonGrantScopes and teammateNonGrantPrefixes are the account/UI state
-// flags a live account reported in teammate scopes and in GET /v3/scopes; they
-// are not grantable permissions, so they are never emitted as grants or scope
-// resources. Every other scope a teammate holds is emitted as a grant.
+// teammateNonGrantScopes and teammateNonGrantPrefixes are the state flags
+// SendGrid adds to teammates automatically; they are not permissions an admin
+// assigns, so they are never emitted as grants or scope resources. Every other
+// scope a teammate holds is emitted as a grant.
+// https://www.twilio.com/docs/sendgrid/ui/account-and-settings/teammate-permissions
 var teammateNonGrantScopes = map[Scope]struct{}{
 	"2fa_exempt":                   {},
 	"2fa_required":                 {},

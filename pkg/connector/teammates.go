@@ -306,8 +306,9 @@ func (u *teammateBuilder) Grants(ctx context.Context, resource *v2.Resource, opt
 
 	// The scope List read this teammate's scopes under the same on-behalf-of,
 	// so each scope emitted above has an "assigned" entitlement unless it was
-	// granted between the two reads; the SDK reports such a grant as an
-	// aggregated warning and the next sync resolves it.
+	// granted between the two reads or the teammate was emitted under two
+	// subusers at once (see shouldEmitTeammate). The SDK reports such a grant
+	// as an aggregated warning; it affects only that sync.
 	return rv, &rs.SyncOpResults{NextPageToken: nextToken}, nil
 }
 

@@ -172,8 +172,9 @@ func TestSync_SubuserDeletedAfterListingCompletes(t *testing.T) {
 
 // TestSync_TeammateUnderTwoSubusersHasNoDanglingGrant proves a teammate listed
 // under two subusers that report different scopes for it gets an entitlement
-// for every scope grant with four workers, whichever subuser emits it: the
-// scope List under the teammate and Grants read its scopes under that subuser.
+// for every scope grant with four workers when the two subusers' checks do not
+// overlap, as the delay on s1 ensures: the scope List under the teammate and
+// Grants read its scopes under the subuser that emits it.
 func TestSync_TeammateUnderTwoSubusersHasNoDanglingGrant(t *testing.T) {
 	api := newOffCatalogSendGrid()
 	api.subusers = append(api.subusers, "s2")
