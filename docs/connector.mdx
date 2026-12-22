@@ -32,7 +32,7 @@ Every permission scope SendGrid reports on a synced teammate appears in C1 as a 
 
 SendGrid adds these account and UI state flags to teammates automatically. They are not synced as scopes or grants: `2fa_exempt`, `2fa_required`, `sender_verification_eligible`, `sender_verification_legacy`, `signup.trigger_confirmation` and `ui.*`.
 
-The `teammates.*` scopes come only with admin status in SendGrid, so they cannot be granted individually.
+The `teammates.*` scopes come only with admin status in SendGrid, so they cannot be granted individually. An admin holds every scope, and SendGrid rejects removing a single scope from an admin, so revoking one scope from an admin fails until admin status is removed in SendGrid.
 
 ## Gather SendGrid credentials 
 
