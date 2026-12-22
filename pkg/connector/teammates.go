@@ -23,10 +23,12 @@ const (
 	accessEntitlement = "access"
 
 	subuserUsernameSessionKeyPrefix = "teammate_subuser_username:"
-	teammateCoveredSessionKeyPrefix = "teammate_covered:"
-	// teammateCoveredAtParent is the coverage of a parent-scope teammate; any
-	// other coverage is the ID of the subuser the teammate is emitted under.
-	teammateCoveredAtParent = "parent"
+	// A teammate's coverage is the ID of the subuser it is emitted under, or
+	// teammateCoveredAtParent for a parent-scope teammate; the scope List reads
+	// the teammate under the same subuser. The key is not "teammate_covered:",
+	// where older builds store "1" for every teammate.
+	teammateCoveredSessionKeyPrefix = "teammate_coverage:"
+	teammateCoveredAtParent         = "parent"
 )
 
 type teammateBuilder struct {
@@ -73,7 +75,6 @@ func (u *teammateBuilder) listRootTeammates(ctx context.Context, opts rs.SyncOpA
 	}
 
 	rv := make([]*v2.Resource, 0, len(teammates))
-	usernames := make([]string, 0, len(teammates))
 	for _, tm := range teammates {
 		res, err := teammateResource(tm, nil, "")
 		if err != nil {
@@ -81,14 +82,7 @@ func (u *teammateBuilder) listRootTeammates(ctx context.Context, opts rs.SyncOpA
 		}
 
 		rv = append(rv, res)
-		usernames = append(usernames, tm.Username)
 	}
-
-	scopes, err := u.listTeammateScopes(ctx, usernames, "")
-	if err != nil {
-		return nil, nil, err
-	}
-	rv = append(rv, scopes...)
 
 	nextToken := ""
 	if len(teammates) != 0 {
@@ -102,7 +96,7 @@ func (u *teammateBuilder) listSubuserTeammates(ctx context.Context, parentResour
 	l := ctxzap.Extract(ctx)
 	subuserID := parentResourceID.GetResource()
 
-	subuserUsername, err := u.getSubuserUsername(ctx, opts, subuserID)
+	subuserUsername, err := getSubuserUsername(ctx, u.client, opts, subuserID)
 	if err != nil {
 		if status.Code(err) == codes.PermissionDenied {
 			l.Debug("baton-sendgrid: missing permission to resolve subuser, skipping its teammates", zap.String("subuser_id", subuserID), zap.Error(err))
@@ -121,7 +115,6 @@ func (u *teammateBuilder) listSubuserTeammates(ctx context.Context, parentResour
 	}
 
 	var rv []*v2.Resource
-	var usernames []string
 	for _, tm := range teammates {
 		shouldEmit, err := u.shouldEmitTeammate(ctx, opts, tm.Username, subuserID)
 		if err != nil {
@@ -136,14 +129,7 @@ func (u *teammateBuilder) listSubuserTeammates(ctx context.Context, parentResour
 			return nil, nil, err
 		}
 		rv = append(rv, res)
-		usernames = append(usernames, tm.Username)
 	}
-
-	scopes, err := u.listTeammateScopes(ctx, usernames, sgclient.OnBehalfOf(subuserUsername))
-	if err != nil {
-		return nil, nil, err
-	}
-	rv = append(rv, scopes...)
 
 	nextToken := ""
 	if len(teammates) != 0 {
@@ -154,7 +140,7 @@ func (u *teammateBuilder) listSubuserTeammates(ctx context.Context, parentResour
 }
 
 // getSubuserUsername resolves a subuser's username from its numeric ID.
-func (u *teammateBuilder) getSubuserUsername(ctx context.Context, opts rs.SyncOpAttrs, subuserID string) (string, error) {
+func getSubuserUsername(ctx context.Context, client SendGridClient, opts rs.SyncOpAttrs, subuserID string) (string, error) {
 	key := subuserUsernameSessionKeyPrefix + subuserID
 	if opts.Session != nil {
 		if raw, found, err := opts.Session.Get(ctx, key); err == nil && found {
@@ -168,7 +154,7 @@ func (u *teammateBuilder) getSubuserUsername(ctx context.Context, opts rs.SyncOp
 	// connector's child List() for that subuser — so the cache lookup above
 	// should always hit in practice. This scan-based call only runs if that
 	// invariant is ever violated (e.g. no session configured).
-	username, err := u.client.GetSubuserUsernameByID(ctx, subuserID)
+	username, err := client.GetSubuserUsernameByID(ctx, subuserID)
 	if err != nil {
 		return "", err
 	}
@@ -178,6 +164,25 @@ func (u *teammateBuilder) getSubuserUsername(ctx context.Context, opts rs.SyncOp
 	}
 
 	return username, nil
+}
+
+// coveringSubuserUsername returns the on-behalf-of a teammate was emitted
+// under: the username of the subuser shouldEmitTeammate recorded, or "" for a
+// parent-scope teammate. A teammate with no record is parent-scope, since the
+// root List records nothing and a sub-account teammate is recorded before it
+// is emitted.
+func coveringSubuserUsername(ctx context.Context, client SendGridClient, opts rs.SyncOpAttrs, username string) (string, error) {
+	if opts.Session == nil {
+		return "", nil
+	}
+	raw, found, err := opts.Session.Get(ctx, teammateCoveredSessionKeyPrefix+username)
+	if err != nil {
+		return "", fmt.Errorf("baton-sendgrid: failed to read teammate coverage for %s: %w", username, err)
+	}
+	if !found || string(raw) == teammateCoveredAtParent {
+		return "", nil
+	}
+	return getSubuserUsername(ctx, client, opts, string(raw))
 }
 
 // shouldEmitTeammate decides whether a teammate discovered under a subuser
@@ -202,6 +207,9 @@ func (u *teammateBuilder) shouldEmitTeammate(ctx context.Context, opts rs.SyncOp
 		return false, err
 	}
 
+	// With parallel workers two subusers can both reach this point for the
+	// same teammate and both emit it; if its scopes differ per subuser, a
+	// scope grant can lack its entitlement for that sync.
 	if opts.Session != nil {
 		coverage := subuserID
 		if existsAtParent {
@@ -224,49 +232,6 @@ func (u *teammateBuilder) isParentScopeTeammate(ctx context.Context, username st
 	}
 
 	return tm != nil && tm.Username == username, nil
-}
-
-// listTeammateScopes returns a scope resource for each grantable scope outside
-// the static floor that the given teammates hold, read under onBehalfOf as
-// Grants reads them. The syncer plans entitlements from every stored resource,
-// so each scope gets its "assigned" entitlement even when the scope List,
-// which knows only the floor and GET /v3/scopes, does not return it.
-func (u *teammateBuilder) listTeammateScopes(ctx context.Context, usernames []string, onBehalfOf sgclient.OnBehalfOf) ([]*v2.Resource, error) {
-	if u.skipScopeResourceType {
-		return nil, nil
-	}
-
-	held := make(map[Scope]struct{})
-	for _, username := range usernames {
-		tm, err := u.client.GetSpecificTeammate(ctx, sgclient.Username(username), onBehalfOf)
-		if err != nil {
-			// A teammate removed since it was listed holds no scopes.
-			if status.Code(err) == codes.NotFound {
-				continue
-			}
-			if onBehalfOf != "" {
-				return nil, fmt.Errorf("baton-sendgrid: failed to get teammate %s of subuser %s: %w", username, onBehalfOf, err)
-			}
-			return nil, fmt.Errorf("baton-sendgrid: failed to get teammate %s: %w", username, err)
-		}
-		for _, s := range tm.Scopes {
-			scope := Scope(s)
-			if _, ok := SendGridScopes[scope]; ok || isTeammateNonGrantScope(scope) {
-				continue
-			}
-			held[scope] = struct{}{}
-		}
-	}
-
-	rv := make([]*v2.Resource, 0, len(held))
-	for _, scope := range sortedScopes(held) {
-		res, err := scopeResource(scope)
-		if err != nil {
-			return nil, err
-		}
-		rv = append(rv, res)
-	}
-	return rv, nil
 }
 
 func (u *teammateBuilder) Entitlements(_ context.Context, resource *v2.Resource, _ rs.SyncOpAttrs) ([]*v2.Entitlement, *rs.SyncOpResults, error) {
@@ -339,11 +304,10 @@ func (u *teammateBuilder) Grants(ctx context.Context, resource *v2.Resource, opt
 		}
 	}
 
-	// List returned this teammate's scopes from this same request, so a scope
-	// emitted above has an "assigned" entitlement when both reads return the
-	// same scopes (as on an http cache hit). Otherwise a scope granted between
-	// them yields a grant whose entitlement appears on the next sync; the SDK
-	// reports it as an aggregated warning.
+	// The scope List read this teammate's scopes under the same on-behalf-of,
+	// so each scope emitted above has an "assigned" entitlement unless it was
+	// granted between the two reads; the SDK reports such a grant as an
+	// aggregated warning and the next sync resolves it.
 	return rv, &rs.SyncOpResults{NextPageToken: nextToken}, nil
 }
 

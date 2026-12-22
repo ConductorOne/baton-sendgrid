@@ -25,12 +25,12 @@ func newOffCatalogSendGrid() *fakeSendGrid {
 	}
 }
 
-// TestSync_TeammateListScopesGetEntitlements pins the SDK behaviour the scope
-// catalog relies on: the syncer stores every resource a List returns whatever
-// its type, and plans entitlements from all stored resources, so a scope the
-// teammate List returns gets its "assigned" entitlement and its grant
-// resolves. It holds with one and four workers, whichever List ends first.
-func TestSync_TeammateListScopesGetEntitlements(t *testing.T) {
+// TestSync_TeammateChildScopesGetEntitlements proves a scope outside the floor
+// and GET /v3/scopes, held by a parent-scope or a sub-account teammate, is
+// stored by the scope List under that teammate with its "assigned"
+// entitlement, and its grant resolves, with one and four workers, whichever
+// List ends first.
+func TestSync_TeammateChildScopesGetEntitlements(t *testing.T) {
 	for _, workers := range []int{1, 4} {
 		for _, slow := range []string{"", "GET /v3/scopes", "GET /v3/teammates"} {
 			for _, syncTypes := range [][]string{nil, {teammateResourceType.Id, scopeResourceType.Id, subuserResourceType.Id}} {
@@ -115,9 +115,9 @@ func TestSync_TeammateListingsPageBy50(t *testing.T) {
 }
 
 // TestSync_ResourceTypeFilter proves the filter wiring through
-// NewLambdaConnector: with scope excluded the teammate List and Grants read no
-// teammate's scopes and no scope resource is stored; with teammate excluded
-// the only request is GET /v3/scopes.
+// NewLambdaConnector: with scope excluded no List or Grants reads a teammate's
+// scopes and no scope resource is stored; with teammate excluded the only
+// request is GET /v3/scopes.
 func TestSync_ResourceTypeFilter(t *testing.T) {
 	newAPI := func() *fakeSendGrid {
 		api := newOffCatalogSendGrid()
@@ -150,8 +150,8 @@ func TestSync_ResourceTypeFilter(t *testing.T) {
 }
 
 // TestSync_TransientScopeReadFailureLosesNothing proves a 503 on a teammate's
-// scope read fails that teammate List page, and the page the syncer retries
-// stores every teammate and scope grant.
+// scope read fails the scope List under that teammate, and the List the syncer
+// retries stores every teammate and scope grant.
 func TestSync_TransientScopeReadFailureLosesNothing(t *testing.T) {
 	for _, line := range []string{"GET /v3/teammates/p1", "GET /v3/teammates/a1 obo=s1"} {
 		api := newOffCatalogSendGrid()
@@ -197,7 +197,7 @@ func TestSync_SubuserDeletedAfterListingCompletes(t *testing.T) {
 // TestSync_TeammateUnderTwoSubusersHasNoDanglingGrant proves a teammate listed
 // under two subusers that report different scopes for it gets an entitlement
 // for every scope grant with four workers, whichever subuser emits it: the
-// teammate List and Grants read its scopes under the same subuser.
+// scope List under the teammate and Grants read its scopes under that subuser.
 func TestSync_TeammateUnderTwoSubusersHasNoDanglingGrant(t *testing.T) {
 	api := newOffCatalogSendGrid()
 	api.subusers = append(api.subusers, "s2")

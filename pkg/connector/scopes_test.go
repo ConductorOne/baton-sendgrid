@@ -2,8 +2,13 @@ package connector
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	sgclient "github.com/conductorone/baton-sendgrid/pkg/connector/client"
 	"github.com/conductorone/baton-sendgrid/pkg/connector/models"
@@ -11,6 +16,7 @@ import (
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	rs "github.com/conductorone/baton-sdk/pkg/types/resource"
+	"github.com/conductorone/baton-sdk/pkg/types/sessions"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -343,19 +349,6 @@ func newCatalogFake() *catalogFake {
 	}
 }
 
-// oboReadErrFake fails teammate reads made on behalf of the given subusers.
-type oboReadErrFake struct {
-	*catalogFake
-	errs map[sgclient.OnBehalfOf]error
-}
-
-func (f *oboReadErrFake) GetSpecificTeammate(ctx context.Context, username sgclient.Username, onBehalfOf sgclient.OnBehalfOf) (*models.TeammateScope, error) {
-	if err := f.errs[onBehalfOf]; err != nil {
-		return nil, err
-	}
-	return f.catalogFake.GetSpecificTeammate(ctx, username, onBehalfOf)
-}
-
 // subuserAccessForbiddenFake answers subuser_access like SendGrid does for a
 // teammate that only exists inside a subuser: 403 when read with
 // on-behalf-of. Parent-scope reads succeed with no subuser access.
@@ -371,10 +364,11 @@ func (f *subuserAccessForbiddenFake) GetTeammatesSubAccess(_ context.Context, _ 
 }
 
 // TestScopeGrants_SubaccountScopesOutsideBothCatalogsResolve runs the scope
-// List, the teammate List (parent and subuser) and Grants as the syncer does,
+// List, the teammate List (parent and subuser), the scope List under each
+// teammate and Grants as the syncer does,
 // with the expected subuser_access 403, and proves every scope grant resolves
 // to an "assigned" entitlement, including scopes absent from the floor and
-// GET /v3/scopes, which only the teammate List returns.
+// GET /v3/scopes, which only the scope List under each teammate returns.
 func TestScopeGrants_SubaccountScopesOutsideBothCatalogsResolve(t *testing.T) {
 	ctx := context.Background()
 	client := &subuserAccessForbiddenFake{catalogFake: newCatalogFake()}
@@ -389,6 +383,14 @@ func TestScopeGrants_SubaccountScopesOutsideBothCatalogsResolve(t *testing.T) {
 	require.NoError(t, err)
 	listed = append(listed, drainTeammateList(t, tb, nil, session)...)
 	listed = append(listed, drainTeammateList(t, tb, sub1ResourceID, session)...)
+	for _, r := range slices.Clone(listed) {
+		if r.Id.ResourceType != teammateResourceType.Id {
+			continue
+		}
+		children, _, err := sb.List(ctx, r.Id, rs.SyncOpAttrs{Session: session})
+		require.NoError(t, err)
+		listed = append(listed, children...)
+	}
 
 	// Entitlement IDs as the syncer stores them: scopeBuilder.Entitlements for
 	// every stored scope resource, whichever List returned it.
@@ -424,4 +426,170 @@ func TestScopeGrants_SubaccountScopesOutsideBothCatalogsResolve(t *testing.T) {
 
 	require.ElementsMatch(t, []string{"billing.read", "mail.send", "zz.offcatalog.parent.read"}, granted["admin-1"])
 	require.ElementsMatch(t, []string{"mail.send", "zz.offcatalog.sub.read"}, granted["local-1"])
+}
+
+// childScopeIDs returns the IDs of the scope resources a child List returned.
+func childScopeIDs(t *testing.T, rv []*v2.Resource) []string {
+	t.Helper()
+	ids := []string{}
+	for _, r := range rv {
+		require.Equal(t, scopeResourceType.Id, r.Id.ResourceType)
+		require.Nil(t, r.ParentResourceId, "a scope held by several teammates is stored once, with no parent")
+		ids = append(ids, r.Id.Resource)
+	}
+	return ids
+}
+
+func teammateID(t *testing.T, username string) *v2.ResourceId {
+	t.Helper()
+	id, err := rs.NewResourceID(teammateResourceType, username)
+	require.NoError(t, err)
+	return id
+}
+
+// TestScopeBuilder_List_UnexpectedParentIsIgnored proves a parent other than
+// a teammate returns nothing and makes no request.
+func TestScopeBuilder_List_UnexpectedParentIsIgnored(t *testing.T) {
+	client := newCatalogFake()
+	sub1, err := rs.NewResourceID(subuserResourceType, 1)
+	require.NoError(t, err)
+
+	rv, results, err := newScopeBuilder(client).List(context.Background(), sub1, rs.SyncOpAttrs{Session: newFakeSessionStore()})
+	require.NoError(t, err)
+	require.Nil(t, results)
+	require.Empty(t, rv)
+	require.Empty(t, client.detailCalls)
+	require.Zero(t, client.scopesCalls)
+}
+
+// TestScopeBuilder_List_TeammateScopesUnderItsCoverage proves the scope List
+// under a teammate reads it on the on-behalf-of its coverage names: parent
+// scope for "parent" coverage, for no coverage and with no session, and the
+// recorded subuser otherwise, resolved from the session or from the subuser
+// listing. It returns the teammate's grantable scopes outside the floor, sorted
+// and once each.
+func TestScopeBuilder_List_TeammateScopesUnderItsCoverage(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		username string
+		session  map[string]string
+		read     string
+		want     []string
+	}{
+		{"parent coverage", "admin-1", map[string]string{teammateCoveredSessionKeyPrefix + "admin-1": teammateCoveredAtParent}, catalogKey("", "admin-1"), []string{"zz.offcatalog.parent.read"}},
+		{"no coverage", "admin-1", map[string]string{}, catalogKey("", "admin-1"), []string{"zz.offcatalog.parent.read"}},
+		{"no session", "admin-1", nil, catalogKey("", "admin-1"), []string{"zz.offcatalog.parent.read"}},
+		{"subuser coverage", "local-1", map[string]string{
+			teammateCoveredSessionKeyPrefix + "local-1": "1",
+			subuserUsernameSessionKeyPrefix + "1":       "sub1",
+		}, catalogKey("sub1", "local-1"), []string{"zz.offcatalog.sub.read"}},
+		{"subuser coverage, username not in the session", "local-1", map[string]string{
+			teammateCoveredSessionKeyPrefix + "local-1": "1",
+		}, catalogKey("sub1", "local-1"), []string{"zz.offcatalog.sub.read"}},
+	} {
+		client := newCatalogFake()
+		client.teammateScopesBy[catalogKey("", "admin-1")] = []string{"zz.offcatalog.parent.read", "mail.send", "zz.offcatalog.parent.read", "2fa_exempt", "ui.provision"}
+		opts := rs.SyncOpAttrs{}
+		if c.session != nil {
+			session := newFakeSessionStore()
+			for k, v := range c.session {
+				session.data[k] = []byte(v)
+			}
+			opts.Session = session
+		}
+
+		rv, results, err := newScopeBuilder(client).List(context.Background(), teammateID(t, c.username), opts)
+		require.NoError(t, err, c.name)
+		require.Empty(t, results.NextPageToken, c.name)
+		require.Equal(t, c.want, childScopeIDs(t, rv), c.name)
+		require.Equal(t, []string{c.read}, client.detailCalls, c.name)
+		require.Zero(t, client.scopesCalls, c.name)
+	}
+}
+
+// TestScopeBuilder_List_TeammateScopesFlagsAndFloorFiltered proves the scope
+// List under a teammate returns no static floor scope and no non-grantable
+// flag, so it adds only the scopes the root List cannot know.
+func TestScopeBuilder_List_TeammateScopesFlagsAndFloorFiltered(t *testing.T) {
+	client := newCatalogFake()
+	client.teammateScopesBy[catalogKey("", "admin-1")] = []string{
+		"billing.read", "mail.send", "zz.b.read", "zz.a.read",
+		"2fa_exempt", "2fa_required", "sender_verification_eligible", "sender_verification_legacy", "signup.trigger_confirmation", "ui.provision",
+	}
+
+	rv, _, err := newScopeBuilder(client).List(context.Background(), teammateID(t, "admin-1"), rs.SyncOpAttrs{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"zz.a.read", "zz.b.read"}, childScopeIDs(t, rv))
+}
+
+// failingSessionStore fails every read.
+type failingSessionStore struct {
+	*fakeSessionStore
+}
+
+func (f failingSessionStore) Get(_ context.Context, _ string, _ ...sessions.SessionStoreOption) ([]byte, bool, error) {
+	return nil, false, status.Error(codes.Unavailable, "session read failed")
+}
+
+// TestScopeBuilder_List_TeammateCoverageReadErrorFailsList proves a failed
+// coverage read fails the List with its code instead of reading the teammate
+// under a guessed on-behalf-of.
+func TestScopeBuilder_List_TeammateCoverageReadErrorFailsList(t *testing.T) {
+	client := newCatalogFake()
+	rv, _, err := newScopeBuilder(client).List(context.Background(), teammateID(t, "local-1"), rs.SyncOpAttrs{Session: failingSessionStore{newFakeSessionStore()}})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.Empty(t, rv)
+	require.Empty(t, client.detailCalls)
+}
+
+// TestScopeBuilder_List_TeammateReadErrors proves, through the real client,
+// that a 404 on the teammate read returns no scopes, and any other status,
+// 403 included, fails the List with its gRPC code, the rate-limit details of a
+// 429 and one connector prefix.
+func TestScopeBuilder_List_TeammateReadErrors(t *testing.T) {
+	for _, c := range []struct {
+		status int
+		code   codes.Code
+	}{
+		{http.StatusNotFound, codes.OK},
+		{http.StatusUnauthorized, codes.Unauthenticated},
+		{http.StatusForbidden, codes.PermissionDenied},
+		{http.StatusTooManyRequests, codes.Unavailable},
+		{http.StatusServiceUnavailable, codes.Unavailable},
+	} {
+		name := http.StatusText(c.status)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.Equal(t, "/v3/teammates/admin-1", r.URL.Path, name)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-RateLimit-Limit", "10")
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(time.Minute).Unix(), 10))
+			w.WriteHeader(c.status)
+			_, _ = w.Write([]byte(`{"errors":[{"field":null,"message":"failed"}]}`))
+		}))
+		ctx := ctxzap.ToContext(context.Background(), zap.NewNop())
+		client, err := sgclient.NewClient(ctx, srv.URL, "test-api-key")
+		require.NoError(t, err)
+
+		rv, _, err := newScopeBuilder(client).List(ctx, teammateID(t, "admin-1"), rs.SyncOpAttrs{Session: newFakeSessionStore()})
+		srv.Close()
+		require.Empty(t, rv, name)
+		if c.code == codes.OK {
+			require.NoError(t, err, name)
+			continue
+		}
+		require.Equal(t, c.code, status.Code(err), name)
+		require.Equal(t, 1, strings.Count(err.Error(), "baton-sendgrid:"), err.Error())
+		require.Contains(t, err.Error(), "teammate admin-1", name)
+		if c.status == http.StatusTooManyRequests {
+			st, _ := status.FromError(err)
+			var limited bool
+			for _, d := range st.Details() {
+				if rl, ok := d.(*v2.RateLimitDescription); ok {
+					limited = rl.GetStatus() == v2.RateLimitDescription_STATUS_OVERLIMIT
+				}
+			}
+			require.True(t, limited, "the 429's rate-limit description survives the wrap")
+		}
+	}
 }

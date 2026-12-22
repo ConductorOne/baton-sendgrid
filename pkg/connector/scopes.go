@@ -15,6 +15,8 @@ import (
 	rs "github.com/conductorone/baton-sdk/pkg/types/resource"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type scopeBuilder struct {
@@ -31,9 +33,17 @@ func (r *scopeBuilder) ResourceType(ctx context.Context) *v2.ResourceType {
 }
 
 // List emits the scope catalog in one page: the static floor and the live
-// GET /v3/scopes response, sorted. teammateBuilder.List adds the scopes the
-// teammates it emits hold outside the floor.
-func (r *scopeBuilder) List(ctx context.Context, _ *v2.ResourceId, _ rs.SyncOpAttrs) ([]*v2.Resource, *rs.SyncOpResults, error) {
+// GET /v3/scopes response, sorted. With a teammate parent (teammateResource
+// sets the ChildResourceType annotation) it emits the scopes that teammate
+// holds outside the floor.
+func (r *scopeBuilder) List(ctx context.Context, parentResourceID *v2.ResourceId, opts rs.SyncOpAttrs) ([]*v2.Resource, *rs.SyncOpResults, error) {
+	if parentResourceID != nil {
+		if isUnexpectedTeammateParent(ctx, parentResourceID, scopeResourceType.Id) {
+			return nil, nil, nil
+		}
+		return r.listTeammateScopes(ctx, parentResourceID.GetResource(), opts)
+	}
+
 	// A failed GET /v3/scopes fails the List with the request's gRPC code, so
 	// the syncer retries transient errors instead of syncing a smaller catalog.
 	live, err := r.client.GetScopes(ctx)
@@ -61,6 +71,45 @@ func (r *scopeBuilder) List(ctx context.Context, _ *v2.ResourceId, _ rs.SyncOpAt
 			return nil, nil, err
 		}
 		rv = append(rv, rb)
+	}
+	return rv, &rs.SyncOpResults{}, nil
+}
+
+// listTeammateScopes returns a scope resource for each grantable scope outside
+// the static floor that the teammate holds, read under the on-behalf-of
+// teammateBuilder.Grants uses, so each scope it grants has an "assigned"
+// entitlement even when GET /v3/scopes does not return it.
+func (r *scopeBuilder) listTeammateScopes(ctx context.Context, username string, opts rs.SyncOpAttrs) ([]*v2.Resource, *rs.SyncOpResults, error) {
+	onBehalfOf, err := coveringSubuserUsername(ctx, r.client, opts, username)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	tm, err := r.client.GetSpecificTeammate(ctx, sgclient.Username(username), sgclient.OnBehalfOf(onBehalfOf))
+	if err != nil {
+		// A teammate removed since it was listed holds no scopes.
+		if status.Code(err) == codes.NotFound {
+			return nil, &rs.SyncOpResults{}, nil
+		}
+		return nil, nil, fmt.Errorf("baton-sendgrid: failed to get scopes of teammate %s: %w", username, err)
+	}
+
+	held := make(map[Scope]struct{})
+	for _, s := range tm.Scopes {
+		scope := Scope(s)
+		if _, ok := SendGridScopes[scope]; ok || isTeammateNonGrantScope(scope) {
+			continue
+		}
+		held[scope] = struct{}{}
+	}
+
+	rv := make([]*v2.Resource, 0, len(held))
+	for _, scope := range sortedScopes(held) {
+		res, err := scopeResource(scope)
+		if err != nil {
+			return nil, nil, err
+		}
+		rv = append(rv, res)
 	}
 	return rv, &rs.SyncOpResults{}, nil
 }
