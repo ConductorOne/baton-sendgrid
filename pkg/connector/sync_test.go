@@ -113,3 +113,38 @@ func TestSync_TeammateListingsPageBy50(t *testing.T) {
 	require.Equal(t, 4, api.requestCount("GET /v3/teammates"), "121 parent teammates: 3 pages and an empty one")
 	require.Equal(t, 3, api.requestCount("GET /v3/teammates obo=s1"), "62 subuser teammates: 2 pages and an empty one")
 }
+
+// TestSync_ResourceTypeFilter proves the filter wiring through
+// NewLambdaConnector: with scope excluded the teammate List and Grants read no
+// teammate's scopes and no scope resource is stored; with teammate excluded
+// the only request is GET /v3/scopes.
+func TestSync_ResourceTypeFilter(t *testing.T) {
+	newAPI := func() *fakeSendGrid {
+		api := newOffCatalogSendGrid()
+		api.subTeammates["s1"] = []string{"a1"}
+		return api
+	}
+
+	api := newAPI()
+	res := realSync(t, api, 1, []string{teammateResourceType.Id, subuserResourceType.Id, teammateInvitationResourceType.Id})
+	require.NoError(t, res.err)
+	require.ElementsMatch(t, []string{"p1", "a1"}, res.resourceIDs(teammateResourceType.Id))
+	require.Empty(t, res.resources[scopeResourceType.Id])
+	require.Zero(t, api.requestCount("GET /v3/scopes"))
+	require.Zero(t, api.requestCount("GET /v3/teammates/p1"), "the parent-scope teammate's scopes are not read")
+	require.Zero(t, api.requestCount("GET /v3/teammates/a1 obo=s1"), "the sub-account teammate's scopes are not read")
+	require.Equal(t, 1, api.requestCount("GET /v3/teammates/a1"), "the parent-scope check is still made")
+
+	// Control: with scope synced, the same reads are made.
+	api = newAPI()
+	res = realSync(t, api, 1, []string{teammateResourceType.Id, subuserResourceType.Id, teammateInvitationResourceType.Id, scopeResourceType.Id})
+	require.NoError(t, res.err)
+	require.Equal(t, 1, api.requestCount("GET /v3/teammates/p1"))
+	require.Equal(t, 1, api.requestCount("GET /v3/teammates/a1 obo=s1"))
+
+	api = newAPI()
+	res = realSync(t, api, 1, []string{scopeResourceType.Id})
+	require.NoError(t, res.err)
+	require.Equal(t, []string{"GET /v3/scopes"}, api.requests)
+	require.Len(t, res.resources[scopeResourceType.Id], len(SendGridScopes))
+}
