@@ -95,11 +95,9 @@ type fakeSendGridClient struct {
 	scopes    []string
 	scopesErr error
 
-	// teammateScopes/teammateScopesErr drive GetSpecificTeammate's scope
-	// payload; when teammateScopes is nil the teammate is looked up in
-	// globalTeammates.
-	teammateScopes    []string
-	teammateScopesErr error
+	// teammateScopes drives GetSpecificTeammate's scope payload; when it is
+	// nil the teammate is looked up in globalTeammates.
+	teammateScopes []string
 }
 
 // GetScopes backs scopeBuilder.List's catalog fetch.
@@ -143,12 +141,9 @@ func (f *fakeSendGridClient) GetSubuserUsernameByID(_ context.Context, subuserID
 // "" means "does this username exist at parent scope", answered against
 // globalTeammates, mirroring the real API's 404-for-missing behavior.
 // teammateScopes, when non-nil, overrides the scope payload (and the username
-// is echoed from the request); teammateScopesErr short-circuits with the
-// error. When both are unset the teammate is looked up in globalTeammates.
+// is echoed from the request). When it is unset the teammate is looked up in
+// globalTeammates.
 func (f *fakeSendGridClient) GetSpecificTeammate(_ context.Context, username sgclient.Username, onBehalfOf sgclient.OnBehalfOf) (*models.TeammateScope, error) {
-	if f.teammateScopesErr != nil {
-		return nil, f.teammateScopesErr
-	}
 	if f.teammateScopes != nil {
 		return &models.TeammateScope{
 			Teammate: models.Teammate{Username: string(username)},
