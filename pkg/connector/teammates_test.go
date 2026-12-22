@@ -23,10 +23,8 @@ import (
 )
 
 // fakeSessionStore is a minimal in-memory sessions.SessionStore, sufficient
-// to exercise the Get/Set pairs the builders use to share state across
-// separate List() calls within a single sync. sessions.WithPrefix prepends
-// the prefix to every key, and GetAll returns only the keys under it with the
-// prefix removed, as the SDK's store does.
+// to exercise the Get/Set pairs teammateBuilder uses to dedupe across
+// separate List() calls within a single sync.
 type fakeSessionStore struct {
 	data map[string][]byte
 }
@@ -35,47 +33,38 @@ func newFakeSessionStore() *fakeSessionStore {
 	return &fakeSessionStore{data: map[string][]byte{}}
 }
 
-func sessionPrefix(ctx context.Context, opts []sessions.SessionStoreOption) string {
-	bag := &sessions.SessionStoreBag{}
-	for _, opt := range opts {
-		_ = opt(ctx, bag)
-	}
-	return bag.Prefix
-}
-
-func (f *fakeSessionStore) Get(ctx context.Context, key string, opts ...sessions.SessionStoreOption) ([]byte, bool, error) {
-	v, ok := f.data[sessionPrefix(ctx, opts)+key]
+func (f *fakeSessionStore) Get(_ context.Context, key string, _ ...sessions.SessionStoreOption) ([]byte, bool, error) {
+	v, ok := f.data[key]
 	return v, ok, nil
 }
 
-// GetMany returns the keys found; its second value lists keys left
-// unprocessed for size, which never happens here.
-func (f *fakeSessionStore) GetMany(ctx context.Context, keys []string, opts ...sessions.SessionStoreOption) (map[string][]byte, []string, error) {
-	prefix := sessionPrefix(ctx, opts)
+func (f *fakeSessionStore) GetMany(_ context.Context, keys []string, _ ...sessions.SessionStoreOption) (map[string][]byte, []string, error) {
 	found := map[string][]byte{}
+	var missing []string
 	for _, k := range keys {
-		if v, ok := f.data[prefix+k]; ok {
+		if v, ok := f.data[k]; ok {
 			found[k] = v
+		} else {
+			missing = append(missing, k)
 		}
 	}
-	return found, nil, nil
+	return found, missing, nil
 }
 
-func (f *fakeSessionStore) Set(ctx context.Context, key string, value []byte, opts ...sessions.SessionStoreOption) error {
-	f.data[sessionPrefix(ctx, opts)+key] = value
+func (f *fakeSessionStore) Set(_ context.Context, key string, value []byte, _ ...sessions.SessionStoreOption) error {
+	f.data[key] = value
 	return nil
 }
 
-func (f *fakeSessionStore) SetMany(ctx context.Context, values map[string][]byte, opts ...sessions.SessionStoreOption) error {
-	prefix := sessionPrefix(ctx, opts)
+func (f *fakeSessionStore) SetMany(_ context.Context, values map[string][]byte, _ ...sessions.SessionStoreOption) error {
 	for k, v := range values {
-		f.data[prefix+k] = v
+		f.data[k] = v
 	}
 	return nil
 }
 
-func (f *fakeSessionStore) Delete(ctx context.Context, key string, opts ...sessions.SessionStoreOption) error {
-	delete(f.data, sessionPrefix(ctx, opts)+key)
+func (f *fakeSessionStore) Delete(_ context.Context, key string, _ ...sessions.SessionStoreOption) error {
+	delete(f.data, key)
 	return nil
 }
 
@@ -84,15 +73,8 @@ func (f *fakeSessionStore) Clear(_ context.Context, _ ...sessions.SessionStoreOp
 	return nil
 }
 
-func (f *fakeSessionStore) GetAll(ctx context.Context, _ string, opts ...sessions.SessionStoreOption) (map[string][]byte, string, error) {
-	prefix := sessionPrefix(ctx, opts)
-	rv := map[string][]byte{}
-	for k, v := range f.data {
-		if strings.HasPrefix(k, prefix) {
-			rv[strings.TrimPrefix(k, prefix)] = v
-		}
-	}
-	return rv, "", nil
+func (f *fakeSessionStore) GetAll(_ context.Context, _ string, _ ...sessions.SessionStoreOption) (map[string][]byte, string, error) {
+	return f.data, "", nil
 }
 
 // fakeSendGridClient is a minimal, page_size=1-forcing implementation of

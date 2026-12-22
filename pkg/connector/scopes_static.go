@@ -8,10 +8,10 @@ type Scope string
 
 // SendGridScopes is the floor of the scope resource catalog and the only part
 // guaranteed across API keys. scopeBuilder.List adds the GET /v3/scopes
-// response (the authenticating key's scopes) and the scopes granted to synced
-// teammates, which depend on the key and the account. Grant emission is not
-// gated on any list: a live account reported billing.* on teammates but not in
-// GET /v3/scopes.
+// response (the authenticating key's scopes) and teammateBuilder.List the
+// scopes held by the teammates it emits; both depend on the key and the
+// account. Grant emission is not gated on any list: a live account reported
+// billing.* on teammates but not in GET /v3/scopes.
 var SendGridScopes = map[Scope]struct{}{
 	"access_settings.activity.read":             {},
 	"access_settings.whitelist.create":          {},
