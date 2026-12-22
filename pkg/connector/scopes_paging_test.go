@@ -13,9 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conductorone/baton-sendgrid/pkg/config"
 	sgclient "github.com/conductorone/baton-sendgrid/pkg/connector/client"
 
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
+	"github.com/conductorone/baton-sdk/pkg/cli"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	rs "github.com/conductorone/baton-sdk/pkg/types/resource"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
@@ -533,4 +535,45 @@ func TestScopeList_TeammateUnderTwoSubusersIsReadOnce(t *testing.T) {
 	}
 	require.Equal(t, 1, reads)
 	require.Contains(t, walkCatalog(calls), "zz.dup.read")
+}
+
+// TestScopeList_SubuserNotSyncedMakesNoSubuserCalls proves the catalog makes
+// no subuser call when subuser is excluded from the sync filter, through the
+// wiring NewLambdaConnector applies, and that it does when subuser is synced.
+func TestScopeList_SubuserNotSyncedMakesNoSubuserCalls(t *testing.T) {
+	for _, tc := range []struct {
+		types        []string
+		subuserCalls bool
+	}{
+		{types: []string{scopeResourceType.Id, teammateResourceType.Id}},
+		{types: []string{scopeResourceType.Id, teammateResourceType.Id, subuserResourceType.Id}, subuserCalls: true},
+	} {
+		api := newPagedSendGrid()
+		srv := httptest.NewServer(api)
+		t.Cleanup(srv.Close)
+		ctx := ctxzap.ToContext(context.Background(), zap.NewNop())
+		cfg := &config.Sendgrid{SendgridApiKey: "test-api-key", BaseUrl: srv.URL}
+		cb, _, err := NewLambdaConnector(ctx, cfg, &cli.ConnectorOpts{SyncResourceTypeIDs: tc.types})
+		require.NoError(t, err)
+		var sb *scopeBuilder
+		for _, s := range cb.(*Connector).ResourceSyncers(ctx) {
+			if b, ok := s.(*scopeBuilder); ok {
+				sb = b
+			}
+		}
+		require.NotNil(t, sb)
+
+		calls, err := walkScopeBuilder(t, ctx, api, sb, scopeWalkOpts{})
+		require.NoError(t, err, tc.types)
+		subuserCalls := 0
+		for _, c := range calls {
+			for _, r := range c.requests {
+				if strings.Contains(r, "/v3/subusers") || strings.Contains(r, "obo=") {
+					subuserCalls++
+				}
+			}
+		}
+		require.Equal(t, tc.subuserCalls, subuserCalls > 0, "subuser calls with sync types %v: %d", tc.types, subuserCalls)
+		require.Contains(t, callWithRequest(t, calls, "GET /v3/teammates offset=2").scopes, "zz.parent.page2.read")
+	}
 }

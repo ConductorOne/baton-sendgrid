@@ -29,10 +29,10 @@ import (
 type scopeBuilder struct {
 	resourceType *v2.ResourceType
 	client       SendGridClient
-	// ignoreSubusers mirrors the subuser builder: when subusers are not
-	// synced, their teammates are not emitted, so their scopes are not
-	// collected for the catalog either.
-	ignoreSubusers bool
+	// skipSubusers is set when subusers are not synced (the Ignore Subusers
+	// option, or subuser excluded from the sync filter): their teammates are
+	// not emitted then, so their scopes are not collected for the catalog.
+	skipSubusers bool
 	// skipTeammateResourceType reports whether teammate is excluded from the
 	// sync filter; no scope grant is emitted then, so teammates are not read.
 	skipTeammateResourceType bool
@@ -173,7 +173,7 @@ func (r *scopeBuilder) listParentTeammateScopes(ctx context.Context, bag *pagina
 	// listing, as in teammateBuilder.List.
 	if len(teammates) == 0 || next == "" {
 		_ = bag.Pop()
-		if !r.ignoreSubusers {
+		if !r.skipSubusers {
 			bag.Push(pagination.PageState{ResourceTypeID: scopePhaseSubusers})
 		}
 	} else if err := bag.Next(next); err != nil {
@@ -516,11 +516,11 @@ func (r *scopeBuilder) Revoke(ctx context.Context, g *v2.Grant) (annotations.Ann
 	return nil, nil
 }
 
-func newScopeBuilder(c SendGridClient, ignoreSubusers bool, skipTeammateResourceType bool) *scopeBuilder {
+func newScopeBuilder(c SendGridClient, skipSubusers bool, skipTeammateResourceType bool) *scopeBuilder {
 	return &scopeBuilder{
 		resourceType:             scopeResourceType,
 		client:                   c,
-		ignoreSubusers:           ignoreSubusers,
+		skipSubusers:             skipSubusers,
 		skipTeammateResourceType: skipTeammateResourceType,
 	}
 }
