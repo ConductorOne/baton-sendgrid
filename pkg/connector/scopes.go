@@ -22,7 +22,9 @@ type scopeBuilder struct {
 	client       SendGridClient
 }
 
-const assignedEntitlement = "assigned"
+const (
+	assignedEntitlement = "assigned"
+)
 
 func (r *scopeBuilder) ResourceType(ctx context.Context) *v2.ResourceType {
 	return scopeResourceType
