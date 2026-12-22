@@ -19,11 +19,13 @@ import (
 
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	batonv1 "github.com/conductorone/baton-sdk/pb/c1/connectorapi/baton/v1"
+	reader_v2 "github.com/conductorone/baton-sdk/pb/c1/reader/v2"
 	"github.com/conductorone/baton-sdk/pkg/cli"
 	"github.com/conductorone/baton-sdk/pkg/connectorbuilder"
 	"github.com/conductorone/baton-sdk/pkg/dotc1z"
 	"github.com/conductorone/baton-sdk/pkg/session"
 	sdkSync "github.com/conductorone/baton-sdk/pkg/sync"
+	"github.com/conductorone/baton-sdk/pkg/types/sessions"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -33,11 +35,13 @@ import (
 )
 
 // fakeSendGrid is an httptest SendGrid API for full syncs. Subuser IDs are
-// their 1-based position in subusers. List endpoints honour limit and offset.
+// subuserIDBase plus their 1-based position in subusers. List endpoints honour
+// limit and offset.
 type fakeSendGrid struct {
 	scopes         []string
 	parent         []string
 	subusers       []string
+	subuserIDBase  int
 	subTeammates   map[string][]string // subuser -> teammates listed on its behalf
 	teammateScopes map[string][]string // "on-behalf-of/username" -> scopes; missing is a 404
 	// delay sleeps before answering a request line with this prefix.
@@ -131,7 +135,7 @@ func (a *fakeSendGrid) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (a *fakeSendGrid) subuserID(username string) int {
 	for i, su := range a.subusers {
 		if su == username {
-			return i + 1
+			return a.subuserIDBase + i + 1
 		}
 	}
 	return 0
@@ -211,21 +215,58 @@ type syncResult struct {
 	warnings     []string
 }
 
+// syncOpts configures realSyncWith.
+type syncOpts struct {
+	workers        int
+	connectorTypes []string // resource types in the connector's options; nil is all
+	syncerTypes    []string // the syncer's resource-type filter; nil is all
+	failFast       bool     // fail the sync on any SDK ingest invariant violation
+	// path is the c1z; a path reused after an interrupted run resumes its sync.
+	path string
+	// interrupt, when it accepts a request line, cancels the sync and answers 503.
+	interrupt func(line string) bool
+	// seed is written into the session of the unfinished sync in path.
+	seed map[string]string
+}
+
 // realSync runs a full sync of the connector against api with the SDK syncer,
-// over loopback gRPC with the SDK's session server as the CLI wires them, and
-// reads back the c1z. syncTypes is the sync resource-type filter (nil syncs
-// every type).
+// with syncTypes as both the connector's and the syncer's resource-type filter
+// (nil syncs every type).
 func realSync(t *testing.T, api http.Handler, workers int, syncTypes []string) *syncResult {
+	t.Helper()
+	return realSyncWith(t, api, syncOpts{workers: workers, connectorTypes: syncTypes, syncerTypes: syncTypes})
+}
+
+// realSyncWith runs a full sync of the connector against api with the SDK
+// syncer, over loopback gRPC with the SDK's session server as the CLI wires
+// them, and reads back the c1z when the sync succeeds.
+func realSyncWith(t *testing.T, api http.Handler, o syncOpts) *syncResult {
 	t.Helper()
 
 	var mu sync.Mutex
 	var warnings []string
-	ctx, cancel := context.WithTimeout(ctxzap.ToContext(context.Background(), zap.New(warnCore{mu: &mu, entries: &warnings})), 2*time.Minute)
+	base := ctxzap.ToContext(context.Background(), zap.New(warnCore{mu: &mu, entries: &warnings}))
+	ctx, cancel := context.WithTimeout(base, 2*time.Minute)
 	defer cancel()
 
-	srv := httptest.NewServer(api)
+	handler := api
+	if o.interrupt != nil {
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			line := r.Method + " " + r.URL.Path
+			if obo := r.Header.Get(sgclient.OnBehalfOfHeaderName); obo != "" {
+				line += " obo=" + obo
+			}
+			if o.interrupt(line) {
+				cancel()
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			api.ServeHTTP(w, r)
+		})
+	}
+	srv := httptest.NewServer(handler)
 	defer srv.Close()
-	cb, _, err := NewLambdaConnector(ctx, &config.Sendgrid{SendgridApiKey: "test-api-key", BaseUrl: srv.URL}, &cli.ConnectorOpts{SyncResourceTypeIDs: syncTypes})
+	cb, _, err := NewLambdaConnector(ctx, &config.Sendgrid{SendgridApiKey: "test-api-key", BaseUrl: srv.URL}, &cli.ConnectorOpts{SyncResourceTypeIDs: o.connectorTypes})
 	require.NoError(t, err)
 
 	lis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
@@ -235,8 +276,8 @@ func realSync(t *testing.T, api http.Handler, workers int, syncTypes []string) *
 	defer conn.Close()
 
 	gs := grpc.NewServer()
-	sessions := session.NewGRPCSessionServer()
-	batonv1.RegisterBatonSessionServiceServer(gs, sessions)
+	sessionServer := session.NewGRPCSessionServer()
+	batonv1.RegisterBatonSessionServiceServer(gs, sessionServer)
 	ss, err := session.NewGRPCSessionStore(ctx, batonv1.NewBatonSessionServiceClient(conn))
 	require.NoError(t, err)
 	cs, err := connectorbuilder.NewConnector(ctx, cb, connectorbuilder.WithSessionStore(ss))
@@ -277,19 +318,28 @@ func realSync(t *testing.T, api http.Handler, workers int, syncTypes []string) *
 		ResourceGetterServiceClient:    v2.NewResourceGetterServiceClient(conn),
 	}
 
-	dir := t.TempDir()
-	path := filepath.Join(dir, "sync.c1z")
+	path := o.path
+	if path == "" {
+		path = filepath.Join(t.TempDir(), "sync.c1z")
+	}
+	dir := filepath.Dir(path)
+	if len(o.seed) > 0 {
+		seedSession(t, base, path, dir, o.seed)
+	}
 	opts := []sdkSync.SyncOpt{
 		sdkSync.WithC1ZPath(path),
 		sdkSync.WithTmpDir(dir),
-		sdkSync.WithWorkerCount(workers),
-		sdkSync.WithSessionStoreBinder(sessions),
-		sdkSync.WithSyncResourceTypes(syncTypes),
+		sdkSync.WithWorkerCount(max(o.workers, 1)),
+		sdkSync.WithSessionStoreBinder(sessionServer),
+		sdkSync.WithSyncResourceTypes(o.syncerTypes),
+	}
+	if o.failFast {
+		opts = append(opts, sdkSync.WithFailFastInvariants())
 	}
 	syncer, err := sdkSync.NewSyncer(ctx, cc, opts...)
 	require.NoError(t, err)
 	rv := &syncResult{err: syncer.Sync(ctx)}
-	require.NoError(t, syncer.Close(ctx))
+	require.NoError(t, syncer.Close(base))
 
 	mu.Lock()
 	rv.warnings = append(rv.warnings, warnings...)
@@ -298,13 +348,13 @@ func realSync(t *testing.T, api http.Handler, workers int, syncTypes []string) *
 		return rv
 	}
 
-	store, err := dotc1z.NewStore(ctx, path, dotc1z.WithReadOnly(true), dotc1z.WithTmpDir(dir))
+	store, err := dotc1z.NewStore(base, path, dotc1z.WithReadOnly(true), dotc1z.WithTmpDir(dir))
 	require.NoError(t, err)
-	defer store.Close(ctx)
+	defer store.Close(base)
 
 	rv.resources = make(map[string][]*v2.Resource)
 	for token := ""; ; {
-		resp, err := store.ListResources(ctx, v2.ResourcesServiceListResourcesRequest_builder{PageToken: token}.Build())
+		resp, err := store.ListResources(base, v2.ResourcesServiceListResourcesRequest_builder{PageToken: token}.Build())
 		require.NoError(t, err)
 		for _, r := range resp.GetList() {
 			rv.resources[r.GetId().GetResourceType()] = append(rv.resources[r.GetId().GetResourceType()], r)
@@ -315,7 +365,7 @@ func realSync(t *testing.T, api http.Handler, workers int, syncTypes []string) *
 	}
 	rv.entitlements = make(map[string]bool)
 	for token := ""; ; {
-		resp, err := store.ListEntitlements(ctx, v2.EntitlementsServiceListEntitlementsRequest_builder{PageToken: token}.Build())
+		resp, err := store.ListEntitlements(base, v2.EntitlementsServiceListEntitlementsRequest_builder{PageToken: token}.Build())
 		require.NoError(t, err)
 		for _, e := range resp.GetList() {
 			rv.entitlements[e.GetId()] = true
@@ -325,7 +375,7 @@ func realSync(t *testing.T, api http.Handler, workers int, syncTypes []string) *
 		}
 	}
 	for token := ""; ; {
-		resp, err := store.ListGrants(ctx, v2.GrantsServiceListGrantsRequest_builder{PageToken: token}.Build())
+		resp, err := store.ListGrants(base, v2.GrantsServiceListGrantsRequest_builder{PageToken: token}.Build())
 		require.NoError(t, err)
 		rv.grants = append(rv.grants, resp.GetList()...)
 		if token = resp.GetNextPageToken(); token == "" {
@@ -333,6 +383,26 @@ func realSync(t *testing.T, api http.Handler, workers int, syncTypes []string) *
 		}
 	}
 	return rv
+}
+
+// seedSession writes values into the session of the unfinished sync in path.
+func seedSession(t *testing.T, ctx context.Context, path, dir string, values map[string]string) {
+	t.Helper()
+	store, err := dotc1z.NewStore(ctx, path, dotc1z.WithTmpDir(dir))
+	require.NoError(t, err)
+	resp, err := store.ListSyncs(ctx, reader_v2.SyncsReaderServiceListSyncsRequest_builder{}.Build())
+	require.NoError(t, err)
+	syncID := ""
+	for _, r := range resp.GetSyncs() {
+		if r.GetEndedAt() == nil {
+			syncID = r.GetId()
+		}
+	}
+	require.NotEmpty(t, syncID, "no unfinished sync to seed")
+	for k, v := range values {
+		require.NoError(t, store.SessionStore().Set(ctx, k, []byte(v), sessions.WithSyncID(syncID)))
+	}
+	require.NoError(t, store.Close(ctx))
 }
 
 func (r *syncResult) resourceIDs(resourceType string) []string {
