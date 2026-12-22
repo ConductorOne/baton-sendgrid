@@ -245,7 +245,7 @@ func (r *scopeBuilder) Revoke(ctx context.Context, g *v2.Grant) (annotations.Ann
 
 	updated, err := r.teammateAfterWrite(ctx, principalUsername, onBehalfOf, "revoking", scopeToRemove)
 	if err != nil {
-		// A teammate that no longer exists holds no scope.
+		// A teammate deleted since the write holds no scope.
 		if status.Code(err) == codes.NotFound {
 			return nil, nil
 		}

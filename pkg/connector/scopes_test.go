@@ -876,7 +876,7 @@ func TestScopeBuilder_Revoke_IgnoredForNonAdminFailsPrecondition(t *testing.T) {
 	require.Len(t, client.reads, 2, "one read before the write and one after it")
 }
 
-// A scope the read after the write no longer shows is revoked, with no
+// A scope absent from the read after the write is revoked, with no
 // annotations.
 func TestScopeBuilder_Revoke_AppliedReturnsNoError(t *testing.T) {
 	client := newDroppingScopeFake()
