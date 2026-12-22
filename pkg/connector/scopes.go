@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	sgclient "github.com/conductorone/baton-sendgrid/pkg/connector/client"
+	"github.com/conductorone/baton-sendgrid/pkg/connector/models"
 
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/annotations"
@@ -177,16 +178,17 @@ func (r *scopeBuilder) Grant(ctx context.Context, principal *v2.Resource, entitl
 		return nil, nil, err
 	}
 
-	// SendGrid answers the PATCH with a 2xx even when it drops a scope it does
-	// not assign to this teammate, so only a read after the write confirms it.
-	updated, err := r.client.GetSpecificTeammateNoCache(ctx, sgclient.Username(principalUsername), sgclient.OnBehalfOf(onBehalfOf))
+	// Observed: SendGrid answers the PATCH with a 2xx while dropping a scope it
+	// does not assign to this teammate (teammates.* on a non-admin), so only a
+	// read after the write confirms it.
+	updated, err := r.teammateAfterWrite(ctx, principalUsername, onBehalfOf, "granting", scopeId)
 	if err != nil {
-		return nil, nil, fmt.Errorf("baton-sendgrid: failed to read scopes of teammate %s after granting %s: %w", principalUsername, scopeId, err)
+		return nil, nil, err
 	}
 	if !slices.Contains(updated.Scopes, scopeId) {
 		return nil, nil, status.Errorf(
 			codes.FailedPrecondition,
-			"baton-sendgrid: SendGrid did not assign scope %s to teammate %s; some scopes are given only to admins",
+			"baton-sendgrid: SendGrid accepted the request but did not assign scope %s to teammate %s",
 			scopeId,
 			principalUsername,
 		)
@@ -241,7 +243,45 @@ func (r *scopeBuilder) Revoke(ctx context.Context, g *v2.Grant) (annotations.Ann
 		return nil, err
 	}
 
+	updated, err := r.teammateAfterWrite(ctx, principalUsername, onBehalfOf, "revoking", scopeToRemove)
+	if err != nil {
+		// A teammate that no longer exists holds no scope.
+		if status.Code(err) == codes.NotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if slices.Contains(updated.Scopes, scopeToRemove) {
+		// Twilio documents that admins hold every scope:
+		// https://www.twilio.com/docs/sendgrid/ui/account-and-settings/teammate-permissions
+		if updated.IsAdmin {
+			return nil, status.Errorf(
+				codes.FailedPrecondition,
+				"baton-sendgrid: SendGrid did not remove scope %s from teammate %s: admins hold every scope, so remove the teammate's admin status first",
+				scopeToRemove,
+				principalUsername,
+			)
+		}
+		return nil, status.Errorf(
+			codes.FailedPrecondition,
+			"baton-sendgrid: SendGrid accepted the request but did not remove scope %s from teammate %s",
+			scopeToRemove,
+			principalUsername,
+		)
+	}
+
 	return nil, nil
+}
+
+// teammateAfterWrite reads the teammate past the HTTP cache under the
+// on-behalf-of the write used, since a 2xx on the PATCH does not show which
+// scopes SendGrid stored.
+func (r *scopeBuilder) teammateAfterWrite(ctx context.Context, username, onBehalfOf, action, scope string) (*models.TeammateScope, error) {
+	tm, err := r.client.GetSpecificTeammateNoCache(ctx, sgclient.Username(username), sgclient.OnBehalfOf(onBehalfOf))
+	if err != nil {
+		return nil, fmt.Errorf("baton-sendgrid: failed to read scopes of teammate %s after %s %s: %w", username, action, scope, err)
+	}
+	return tm, nil
 }
 
 func newScopeBuilder(c SendGridClient) *scopeBuilder {
