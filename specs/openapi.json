@@ -3,7 +3,7 @@
   "info": {
     "title": "SendGrid v3 API (baton-sendgrid surface)",
     "version": "2026-12-22",
-    "description": "The subset of the SendGrid v3 API that baton-sendgrid calls. Scope is connector scope: thirteen operations, and only the fields the connector's structs declare. Sources are the twilio.com/docs/sendgrid reference pages (most are cited next to the client method) and the vendor's published OpenAPI files behind them, github.com/twilio/sendgrid-oai at 51a0dee5a218634f0775cdc589e3d728136674de; all accessed 2026-12-22. Success status codes, enums and nullability are taken from those pages per endpoint, and a field is marked required only where the vendor documents it. Error statuses: doRequest handles every non-2xx response the same way, so the other twelve operations list one common set (400, 401, 403, 404, 429) that reflects the connector's handling, not each page; listScopes lists the codes its page documents."
+    "description": "The subset of the SendGrid v3 API that baton-sendgrid calls. Scope is connector scope: thirteen operations, and only the fields the connector's structs declare. Sources are the twilio.com/docs/sendgrid reference pages (most are cited next to the client method) and the vendor's published OpenAPI files behind them, github.com/twilio/sendgrid-oai at 51a0dee5a218634f0775cdc589e3d728136674de; all accessed 2026-12-22. Success status codes, enums and nullability are taken from those pages per endpoint, and a field is marked required only where the vendor documents it. Error statuses: doRequest handles every non-2xx response the same way. The other twelve operations list a common set (400, 401, 403, 404, 429), plus 500 where the vendor documents it, rather than each page's list; listScopes lists the codes its page documents."
   },
   "servers": [
     {
@@ -441,6 +441,9 @@
           },
           "429": {
             "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
           }
         }
       }
@@ -507,7 +510,7 @@
       "post": {
         "operationId": "createSubuser",
         "summary": "Create a subuser",
-        "description": "client.go CreateSubuser. Declared on the connector's client interface but not called by any syncer at this commit.",
+        "description": "client.go CreateSubuser. Declared on the client interface; no builder calls it.",
         "requestBody": {
           "required": true,
           "content": {
@@ -536,6 +539,9 @@
           },
           "429": {
             "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
           }
         }
       }
@@ -544,7 +550,7 @@
       "delete": {
         "operationId": "deleteSubuser",
         "summary": "Delete a subuser",
-        "description": "client.go DeleteSubuser. Addressed by username; callers holding only an id must resolve it via listSubusers first. Declared on the connector's client interface but not called by any syncer at this commit.",
+        "description": "client.go DeleteSubuser. Addressed by username; callers holding only an id must resolve it via listSubusers first. Declared on the client interface; no builder calls it.",
         "parameters": [
           {
             "name": "username",
@@ -580,8 +586,8 @@
     "/v3/subusers/{username}/website_access": {
       "patch": {
         "operationId": "setSubuserWebsiteAccess",
-        "summary": "Enable or disable a subuser",
-        "description": "client.go SetSubuserDisabled. SendGrid has no delete-vs-disable distinction here; this toggles website access. Declared on the connector's client interface but not called by any syncer at this commit.",
+        "summary": "Enable or disable a subuser's website access",
+        "description": "client.go SetSubuserDisabled. Changes website access only; the subuser can still send email. Disabling the subuser is a separate SendGrid operation. Declared on the client interface; no builder calls it.",
         "parameters": [
           {
             "name": "username",
@@ -633,7 +639,7 @@
       "get": {
         "operationId": "listScopes",
         "summary": "List the API key's scopes",
-        "description": "client.go GetScopes. Returns the scopes held by the authenticating API key in one unpaginated object. scopeBuilder.List adds them to the static floor in scopes_static.go to build the scope catalog. The vendor documents an optional on-behalf-of header; the connector never sends it here, so the catalog comes from the parent account's key. Source: https://www.twilio.com/docs/sendgrid/api-reference/api-key-permissions/retrieve-a-list-of-scopes-for-which-this-user-has-access",
+        "description": "client.go GetScopes. Returns the scopes held by the authenticating API key in one unpaginated object. scopeBuilder.List adds them, without SendGrid's state flags, to the static floor in scopes_static.go. The vendor documents an optional on-behalf-of header; the connector never sends it here, so the result is always for the configured API key. Source: https://www.twilio.com/docs/sendgrid/api-reference/api-key-permissions/retrieve-a-list-of-scopes-for-which-this-user-has-access",
         "responses": {
           "200": {
             "description": "Success.",
@@ -790,7 +796,7 @@
             }
           }
         ],
-        "description": "A teammate plus their granted scopes. models.TeammateScope embeds Teammate, and the connector reads the promoted fields: Username in teammateBuilder.isParentScopeTeammate, and IsAdmin with Scopes in scopeBuilder Grant and Revoke, which send both back through updateTeammatePermissions. Scope strings are not a closed set: the connector's scope catalog is the static floor in scopes_static.go plus listScopes, and a teammate can hold scopes outside both."
+        "description": "A teammate plus their granted scopes. models.TeammateScope embeds Teammate, and the connector reads the promoted fields: Username in teammateBuilder.isParentScopeTeammate, and IsAdmin with Scopes in scopeBuilder Grant and Revoke, which send both back through updateTeammatePermissions. Scope strings are not a closed set: the connector's scope catalog is the static floor in scopes_static.go, plus listScopes, plus the scopes each teammate holds, without SendGrid's state flags."
       },
       "TeammateInvitation": {
         "type": "object",
@@ -859,7 +865,11 @@
             "type": "boolean"
           },
           "permission_type": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "admin",
+              "restricted"
+            ]
           },
           "scopes": {
             "type": "array",
@@ -929,7 +939,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Must be empty when is_admin is true."
+            "description": "Documented as should be empty when is_admin is true. The connector sends null for an admin."
           },
           "is_admin": {
             "type": "boolean"
@@ -972,8 +982,7 @@
             "format": "email"
           },
           "password": {
-            "type": "string",
-            "format": "password"
+            "type": "string"
           },
           "ips": {
             "type": "array",
@@ -983,7 +992,11 @@
             "description": "IPs assigned to the subuser."
           },
           "region": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "global",
+              "eu"
+            ]
           },
           "include_region": {
             "type": "boolean"
