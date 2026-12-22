@@ -148,3 +148,65 @@ func TestSync_ResourceTypeFilter(t *testing.T) {
 	require.Equal(t, []string{"GET /v3/scopes"}, api.requests)
 	require.Len(t, res.resources[scopeResourceType.Id], len(SendGridScopes))
 }
+
+// TestSync_TransientScopeReadFailureLosesNothing proves a 503 on a teammate's
+// scope read fails that teammate List page, and the page the syncer retries
+// stores every teammate and scope grant.
+func TestSync_TransientScopeReadFailureLosesNothing(t *testing.T) {
+	for _, line := range []string{"GET /v3/teammates/p1", "GET /v3/teammates/a1 obo=s1"} {
+		api := newOffCatalogSendGrid()
+		failed := false
+		api.hook = func(l string) (int, http.Header) {
+			if l == line && !failed {
+				failed = true
+				return http.StatusServiceUnavailable, nil
+			}
+			return 0, nil
+		}
+
+		res := realSync(t, api, 1, nil)
+		require.NoError(t, res.err, line)
+		require.True(t, failed, line)
+		require.ElementsMatch(t, []string{"p1", "a1"}, res.resourceIDs(teammateResourceType.Id), line)
+		require.NotNil(t, res.scopeGrant("zz.parent.only.read", "p1"), line)
+		require.NotNil(t, res.scopeGrant("zz.sub.only.read", "a1"), line)
+		require.Empty(t, res.danglingGrants(), line)
+	}
+}
+
+// TestSync_SubuserDeletedAfterListingCompletes proves the sync completes when
+// a subuser is deleted after it was listed and SendGrid answers 404 for its
+// teammates: the syncer records the parented List's NotFound as a warning.
+func TestSync_SubuserDeletedAfterListingCompletes(t *testing.T) {
+	api := newOffCatalogSendGrid()
+	api.subusers = append(api.subusers, "s2")
+	api.hook = func(line string) (int, http.Header) {
+		if line == "GET /v3/teammates obo=s2" {
+			return http.StatusNotFound, nil
+		}
+		return 0, nil
+	}
+
+	res := realSync(t, api, 1, nil)
+	require.NoError(t, res.err)
+	require.ElementsMatch(t, []string{"p1", "a1"}, res.resourceIDs(teammateResourceType.Id))
+	require.NotNil(t, res.scopeGrant("zz.sub.only.read", "a1"))
+	require.Empty(t, res.danglingGrants())
+}
+
+// TestSync_TeammateUnderTwoSubusersHasNoDanglingGrant proves a teammate listed
+// under two subusers that report different scopes for it gets an entitlement
+// for every scope grant with four workers, whichever subuser emits it: the
+// teammate List and Grants read its scopes under the same subuser.
+func TestSync_TeammateUnderTwoSubusersHasNoDanglingGrant(t *testing.T) {
+	api := newOffCatalogSendGrid()
+	api.subusers = append(api.subusers, "s2")
+	api.subTeammates["s2"] = []string{"a1"}
+	api.teammateScopes["s2/a1"] = []string{"zz.sub.s2.read"}
+	api.delay = map[string]time.Duration{"GET /v3/teammates obo=s1": 5 * time.Millisecond}
+
+	res := realSync(t, api, 4, nil)
+	require.NoError(t, res.err)
+	require.Contains(t, res.resourceIDs(teammateResourceType.Id), "a1")
+	require.Empty(t, res.danglingGrants())
+}
