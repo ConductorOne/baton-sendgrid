@@ -308,7 +308,7 @@ func (h *SendGridClient) GetScopes(ctx context.Context) ([]string, error) {
 	var res models.ScopesResponse
 	err := h.doRequest(ctx, http.MethodGet, h.getUrl(ScopesEndpoint), &res, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get scopes: %w", err)
+		return nil, err
 	}
 	return res.Scopes, nil
 }
