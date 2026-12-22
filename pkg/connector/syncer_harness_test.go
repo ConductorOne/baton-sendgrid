@@ -137,6 +137,19 @@ func (a *fakeSendGrid) subuserID(username string) int {
 	return 0
 }
 
+// requestCount returns how many requests had this request line.
+func (a *fakeSendGrid) requestCount(line string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n := 0
+	for _, r := range a.requests {
+		if r == line {
+			n++
+		}
+	}
+	return n
+}
+
 // connectorClient is a types.ConnectorClient over one gRPC connection.
 type connectorClient struct {
 	v2.ResourceTypesServiceClient

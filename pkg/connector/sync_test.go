@@ -84,3 +84,32 @@ func TestSync_TransientParentCheckFailureLosesNoTeammate(t *testing.T) {
 	require.NotNil(t, res.scopeGrant("zz.sub.a2.read", "a2"))
 	require.Empty(t, res.danglingGrants())
 }
+
+// TestSync_TeammateListingsPageBy50 proves every teammate is synced when the
+// parent and subuser listings span several 50-teammate pages, and counts the
+// list requests: one per page plus the empty page that ends each listing.
+func TestSync_TeammateListingsPageBy50(t *testing.T) {
+	api := newOffCatalogSendGrid()
+	var want []string
+	for i := range 120 {
+		u := fmt.Sprintf("p%03d", i)
+		api.parent = append(api.parent, u)
+		api.teammateScopes["/"+u] = []string{"mail.send"}
+		want = append(want, u)
+	}
+	for i := range 60 {
+		u := fmt.Sprintf("a%03d", i)
+		api.subTeammates["s1"] = append(api.subTeammates["s1"], u)
+		api.teammateScopes["s1/"+u] = []string{fmt.Sprintf("zz.sub.%03d.read", i)}
+		want = append(want, u)
+	}
+	want = append(want, "p1", "a1")
+
+	res := realSync(t, api, 1, nil)
+	require.NoError(t, res.err)
+	require.ElementsMatch(t, want, res.resourceIDs(teammateResourceType.Id))
+	require.NotNil(t, res.scopeGrant("zz.sub.059.read", "a059"))
+	require.Empty(t, res.danglingGrants())
+	require.Equal(t, 4, api.requestCount("GET /v3/teammates"), "121 parent teammates: 3 pages and an empty one")
+	require.Equal(t, 3, api.requestCount("GET /v3/teammates obo=s1"), "62 subuser teammates: 2 pages and an empty one")
+}

@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/conductorone/baton-sendgrid/pkg/connector/models"
+
+	"github.com/conductorone/baton-sdk/pkg/pagination"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -198,4 +200,46 @@ func TestGetScopes_ErrorStatusKeepsGrpcCode(t *testing.T) {
 		require.NotContains(t, err.Error(), "field: null", tc.status)
 		require.Empty(t, scopes, tc.status)
 	}
+}
+
+// limitHandler answers every list request with an empty page and records the
+// limit each path was requested with.
+type limitHandler struct {
+	limits map[string]string
+}
+
+func (h *limitHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.limits[r.URL.Path] = r.URL.Query().Get("limit")
+	w.Header().Set("Content-Type", "application/json")
+	if r.URL.Path == "/v3/subusers" {
+		_, _ = w.Write([]byte(`[]`))
+		return
+	}
+	_, _ = w.Write([]byte(`{"result":[]}`))
+}
+
+// TestListPageLimits proves teammate listings, parent and on behalf of a
+// subuser, request 50 teammates per page and the other listings 500.
+func TestListPageLimits(t *testing.T) {
+	h := &limitHandler{limits: map[string]string{}}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	ctx := ctxzap.ToContext(context.Background(), zap.NewNop())
+	c, err := NewClient(ctx, srv.URL, "test-api-key")
+	require.NoError(t, err)
+
+	_, _, err = c.GetTeammates(ctx, &pagination.Token{}, "")
+	require.NoError(t, err)
+	require.Equal(t, "50", h.limits["/v3/teammates"])
+	delete(h.limits, "/v3/teammates")
+	_, _, err = c.GetTeammates(ctx, &pagination.Token{}, "sub1")
+	require.NoError(t, err)
+	require.Equal(t, "50", h.limits["/v3/teammates"])
+
+	_, _, err = c.GetSubusers(ctx, &pagination.Token{})
+	require.NoError(t, err)
+	_, _, err = c.GetPendingTeammates(ctx, &pagination.Token{})
+	require.NoError(t, err)
+	require.Equal(t, "500", h.limits["/v3/subusers"])
+	require.Equal(t, "500", h.limits["/v3/teammates/pending"])
 }
