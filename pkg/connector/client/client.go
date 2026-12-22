@@ -83,10 +83,6 @@ func (c CustomErr) Error() string {
 	return strings.Join(msgs, "; ")
 }
 
-// teammatePageLimit is the page size of teammate listings. The teammate List
-// reads each teammate it emits, so this bounds the reads in one List call.
-const teammatePageLimit = 50
-
 // SendGridClient is a client for the SendGrid API.
 type SendGridClient struct {
 	httpClient *uhttp.BaseHttpClient
@@ -217,7 +213,7 @@ func (h *SendGridClient) GetTeammates(ctx context.Context, pToken *pagination.To
 
 	uri := h.getUrl(RetrieveAllTeammatesEndpoint)
 	query := uri.Query()
-	query.Add("limit", fmt.Sprintf("%d", teammatePageLimit))
+	query.Add("limit", fmt.Sprintf("%d", h.pageLimit))
 	query.Add("offset", fmt.Sprintf("%d", offset))
 
 	uri.RawQuery = query.Encode()

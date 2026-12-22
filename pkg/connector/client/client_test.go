@@ -219,8 +219,8 @@ func (h *limitHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(`{"result":[]}`))
 }
 
-// TestListPageLimits proves teammate listings, parent and on behalf of a
-// subuser, request 50 teammates per page and the other listings 500.
+// TestListPageLimits proves every listing, teammates included (parent and on
+// behalf of a subuser), requests 500 items per page.
 func TestListPageLimits(t *testing.T) {
 	h := &limitHandler{limits: map[string]string{}}
 	srv := httptest.NewServer(h)
@@ -231,11 +231,11 @@ func TestListPageLimits(t *testing.T) {
 
 	_, _, err = c.GetTeammates(ctx, &pagination.Token{}, "")
 	require.NoError(t, err)
-	require.Equal(t, "50", h.limits["/v3/teammates"])
+	require.Equal(t, "500", h.limits["/v3/teammates"])
 	delete(h.limits, "/v3/teammates")
 	_, _, err = c.GetTeammates(ctx, &pagination.Token{}, "sub1")
 	require.NoError(t, err)
-	require.Equal(t, "50", h.limits["/v3/teammates"])
+	require.Equal(t, "500", h.limits["/v3/teammates"])
 
 	_, _, err = c.GetSubusers(ctx, &pagination.Token{})
 	require.NoError(t, err)
