@@ -555,3 +555,96 @@ func TestTeammateBuilder_Grants_ExcludesPseudoFlags(t *testing.T) {
 		[]string{"2fa_exempt", "2fa_required", "sender_verification_eligible", "sender_verification_legacy", "signup.trigger_confirmation", "ui.read"},
 		scopes)
 }
+
+// listedScopes returns the scope resource IDs among a List call's resources.
+func listedScopes(rv []*v2.Resource) []string {
+	var scopes []string
+	for _, r := range rv {
+		if r.Id.ResourceType == scopeResourceType.Id {
+			scopes = append(scopes, r.Id.Resource)
+		}
+	}
+	return scopes
+}
+
+// TestTeammateBuilder_List_ReturnsScopesOfEmittedTeammates proves each List
+// page returns, next to its teammates, the grantable scopes outside the static
+// floor that exactly those teammates hold, read under the on-behalf-of Grants
+// uses, sorted and once each, and that the page token follows the teammate
+// listing only.
+func TestTeammateBuilder_List_ReturnsScopesOfEmittedTeammates(t *testing.T) {
+	client := newCatalogFake()
+	client.teammateScopesBy[catalogKey("", "admin-1")] = []string{"zz.b.read", "zz.a.read", "mail.send", "zz.a.read", "2fa_exempt", "ui.provision"}
+	client.globalTeammates = append(client.globalTeammates, &models.Teammate{Username: "admin-2", Email: "admin-2@example.com"})
+	tb := newTeammateBuilder(client, false)
+	ctx := context.Background()
+
+	rv, results, err := tb.List(ctx, nil, rs.SyncOpAttrs{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"zz.a.read", "zz.b.read"}, listedScopes(rv))
+	require.Len(t, rv, 3)
+	require.Equal(t, "1", results.NextPageToken, "one of two teammates listed, so the next offset is 1")
+	require.Equal(t, []string{catalogKey("", "admin-1")}, client.detailCalls)
+
+	// The subuser page reads only the teammate it emits, on its behalf; the
+	// parent admin listed there is not emitted and not read under the subuser.
+	client.detailCalls = nil
+	sub1, err := rs.NewResourceID(subuserResourceType, 1)
+	require.NoError(t, err)
+	session := newFakeSessionStore()
+	var scopes []string
+	for token := ""; ; {
+		rv, results, err := tb.List(ctx, sub1, rs.SyncOpAttrs{PageToken: pagination.Token{Token: token}, Session: session})
+		require.NoError(t, err)
+		scopes = append(scopes, listedScopes(rv)...)
+		if token = results.NextPageToken; token == "" {
+			break
+		}
+	}
+	require.Equal(t, []string{"zz.offcatalog.sub.read"}, scopes)
+	require.NotContains(t, client.detailCalls, catalogKey("sub1", "admin-1"))
+	require.Contains(t, client.detailCalls, catalogKey("sub1", "local-1"))
+}
+
+// TestTeammateBuilder_List_TeammateScopeReadErrors proves a 404 on a
+// teammate's read emits the teammate with no scopes, and any other error
+// fails the page with its gRPC code, naming the teammate and subuser once.
+func TestTeammateBuilder_List_TeammateScopeReadErrors(t *testing.T) {
+	ctx := context.Background()
+	sub1, err := rs.NewResourceID(subuserResourceType, 1)
+	require.NoError(t, err)
+
+	client := newCatalogFake()
+	delete(client.teammateScopesBy, catalogKey("sub1", "local-1"))
+	rv := drainTeammateList(t, newTeammateBuilder(client, false), sub1, newFakeSessionStore())
+	require.Len(t, rv, 1)
+	require.Equal(t, "local-1", rv[0].Id.Resource)
+
+	for _, code := range []codes.Code{codes.Unavailable, codes.PermissionDenied, codes.Unauthenticated} {
+		client := &oboReadErrFake{catalogFake: newCatalogFake(), errs: map[sgclient.OnBehalfOf]error{"sub1": status.Error(code, "read failed")}}
+		tb := newTeammateBuilder(client, false)
+		var err error
+		for token := ""; err == nil; {
+			var results *rs.SyncOpResults
+			_, results, err = tb.List(ctx, sub1, rs.SyncOpAttrs{PageToken: pagination.Token{Token: token}, Session: newFakeSessionStore()})
+			if err == nil {
+				require.NotEmpty(t, results.NextPageToken, "the page reading local-1 must fail")
+				token = results.NextPageToken
+			}
+		}
+		require.Equal(t, code, status.Code(err), code.String())
+		require.Equal(t, 1, strings.Count(err.Error(), "teammate local-1 of subuser sub1"), err.Error())
+		require.Equal(t, 1, strings.Count(err.Error(), "baton-sendgrid:"), err.Error())
+	}
+}
+
+// TestTeammateBuilder_List_ScopeNotSyncedReadsNoScopes proves List makes no
+// teammate read for scopes and returns no scope resource when scope is
+// excluded from the sync.
+func TestTeammateBuilder_List_ScopeNotSyncedReadsNoScopes(t *testing.T) {
+	client := newCatalogFake()
+	rv := drainTeammateList(t, newTeammateBuilder(client, true), nil, nil)
+	require.Len(t, rv, 1)
+	require.Empty(t, listedScopes(rv))
+	require.Empty(t, client.detailCalls)
+}

@@ -70,6 +70,7 @@ func (u *teammateBuilder) listRootTeammates(ctx context.Context, opts rs.SyncOpA
 	}
 
 	rv := make([]*v2.Resource, 0, len(teammates))
+	usernames := make([]string, 0, len(teammates))
 	for _, tm := range teammates {
 		res, err := teammateResource(tm, nil, "")
 		if err != nil {
@@ -77,7 +78,14 @@ func (u *teammateBuilder) listRootTeammates(ctx context.Context, opts rs.SyncOpA
 		}
 
 		rv = append(rv, res)
+		usernames = append(usernames, tm.Username)
 	}
+
+	scopes, err := u.listTeammateScopes(ctx, usernames, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	rv = append(rv, scopes...)
 
 	nextToken := ""
 	if len(teammates) != 0 {
@@ -110,6 +118,7 @@ func (u *teammateBuilder) listSubuserTeammates(ctx context.Context, parentResour
 	}
 
 	var rv []*v2.Resource
+	var usernames []string
 	for _, tm := range teammates {
 		shouldEmit, err := u.shouldEmitTeammate(ctx, opts, tm.Username)
 		if err != nil {
@@ -124,7 +133,14 @@ func (u *teammateBuilder) listSubuserTeammates(ctx context.Context, parentResour
 			return nil, nil, err
 		}
 		rv = append(rv, res)
+		usernames = append(usernames, tm.Username)
 	}
+
+	scopes, err := u.listTeammateScopes(ctx, usernames, sgclient.OnBehalfOf(subuserUsername))
+	if err != nil {
+		return nil, nil, err
+	}
+	rv = append(rv, scopes...)
 
 	nextToken := ""
 	if len(teammates) != 0 {
@@ -201,6 +217,49 @@ func (u *teammateBuilder) isParentScopeTeammate(ctx context.Context, username st
 	return tm != nil && tm.Username == username, nil
 }
 
+// listTeammateScopes returns a scope resource for each grantable scope outside
+// the static floor that the given teammates hold, read under onBehalfOf as
+// Grants reads them. The syncer plans entitlements from every stored resource,
+// so each scope gets its "assigned" entitlement even when the scope List,
+// which knows only the floor and GET /v3/scopes, does not return it.
+func (u *teammateBuilder) listTeammateScopes(ctx context.Context, usernames []string, onBehalfOf sgclient.OnBehalfOf) ([]*v2.Resource, error) {
+	if u.skipScopeResourceType {
+		return nil, nil
+	}
+
+	held := make(map[Scope]struct{})
+	for _, username := range usernames {
+		tm, err := u.client.GetSpecificTeammate(ctx, sgclient.Username(username), onBehalfOf)
+		if err != nil {
+			// A teammate removed since it was listed holds no scopes.
+			if status.Code(err) == codes.NotFound {
+				continue
+			}
+			if onBehalfOf != "" {
+				return nil, fmt.Errorf("baton-sendgrid: failed to get teammate %s of subuser %s: %w", username, onBehalfOf, err)
+			}
+			return nil, fmt.Errorf("baton-sendgrid: failed to get teammate %s: %w", username, err)
+		}
+		for _, s := range tm.Scopes {
+			scope := Scope(s)
+			if _, ok := SendGridScopes[scope]; ok || isTeammateNonGrantScope(scope) {
+				continue
+			}
+			held[scope] = struct{}{}
+		}
+	}
+
+	rv := make([]*v2.Resource, 0, len(held))
+	for _, scope := range sortedScopes(held) {
+		res, err := scopeResource(scope)
+		if err != nil {
+			return nil, err
+		}
+		rv = append(rv, res)
+	}
+	return rv, nil
+}
+
 func (u *teammateBuilder) Entitlements(_ context.Context, resource *v2.Resource, _ rs.SyncOpAttrs) ([]*v2.Entitlement, *rs.SyncOpResults, error) {
 	var rv []*v2.Entitlement
 	assigmentOptions := []ent.EntitlementOption{
@@ -271,11 +330,11 @@ func (u *teammateBuilder) Grants(ctx context.Context, resource *v2.Resource, opt
 		}
 	}
 
-	// scopeBuilder.List lists the scopes it reads with this same request, so a
-	// scope emitted above has an "assigned" entitlement when both reads return
-	// the same scopes (as on an http cache hit). Otherwise a scope granted
-	// between them yields a grant whose entitlement appears on the next sync;
-	// the SDK reports it as an aggregated warning.
+	// List returned this teammate's scopes from this same request, so a scope
+	// emitted above has an "assigned" entitlement when both reads return the
+	// same scopes (as on an http cache hit). Otherwise a scope granted between
+	// them yields a grant whose entitlement appears on the next sync; the SDK
+	// reports it as an aggregated warning.
 	return rv, &rs.SyncOpResults{NextPageToken: nextToken}, nil
 }
 

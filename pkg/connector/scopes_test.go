@@ -608,6 +608,7 @@ func TestScopeGrants_SubaccountScopesOutsideBothCatalogsResolve(t *testing.T) {
 	sub1ResourceID, err := rs.NewResourceID(subuserResourceType, 1)
 	require.NoError(t, err)
 	teammates = append(teammates, drainTeammateList(t, tb, sub1ResourceID, session)...)
+	teammates = slices.DeleteFunc(teammates, func(r *v2.Resource) bool { return r.Id.ResourceType != teammateResourceType.Id })
 	require.Len(t, teammates, 2, "parent admin once, sub-account teammate once")
 
 	granted := make(map[string][]string)
