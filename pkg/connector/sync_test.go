@@ -307,6 +307,24 @@ func TestSync_RateLimitedTeammateReadsLoseNothing(t *testing.T) {
 	require.Empty(t, res.danglingGrants())
 }
 
+// TestSync_AdminTeammatesScopeGrantResolves proves a teammates.* scope an
+// admin holds is still stored with its "assigned" entitlement and a resolved
+// grant, even though the entitlement is no longer grantable.
+func TestSync_AdminTeammatesScopeGrantResolves(t *testing.T) {
+	api := newOffCatalogSendGrid()
+	api.scopes = append(api.scopes, "teammates.read")
+	api.teammateScopes["/p1"] = append(api.teammateScopes["/p1"], "teammates.read", "teammates.update")
+
+	res := realSyncWith(t, api, syncOpts{failFast: true})
+	require.NoError(t, res.err)
+	for _, scope := range []string{"teammates.read", "teammates.update"} {
+		require.Contains(t, res.resourceIDs(scopeResourceType.Id), scope)
+		require.True(t, res.entitlements["scope:"+scope+":"+assignedEntitlement], scope)
+		require.NotNil(t, res.scopeGrant(scope, "p1"), scope)
+	}
+	require.Empty(t, res.danglingGrants())
+}
+
 // TestSync_ResumedBetweenTeammateAndScopeLists cancels a sync at the scope
 // List under a parent-scope and under a sub-account teammate, resumes it from
 // the same c1z, and proves the resumed sync reads the sub-account teammate on

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	sgclient "github.com/conductorone/baton-sendgrid/pkg/connector/client"
 	"github.com/conductorone/baton-sendgrid/pkg/connector/models"
@@ -27,6 +28,10 @@ type scopeBuilder struct {
 
 const (
 	assignedEntitlement = "assigned"
+
+	// SendGrid assigns the scopes under this prefix only through admin status,
+	// so they are not grantable on their own.
+	adminOnlyScopePrefix = "teammates."
 )
 
 func (r *scopeBuilder) ResourceType(ctx context.Context) *v2.ResourceType {
@@ -118,9 +123,11 @@ func (r *scopeBuilder) listTeammateScopes(ctx context.Context, username string, 
 func (r *scopeBuilder) Entitlements(_ context.Context, resource *v2.Resource, _ rs.SyncOpAttrs) ([]*v2.Entitlement, *rs.SyncOpResults, error) {
 	var rv []*v2.Entitlement
 	assigmentOptions := []ent.EntitlementOption{
-		ent.WithGrantableTo(teammateResourceType),
 		ent.WithDescription(fmt.Sprintf("Assigned %s to scopes", teammateResourceType.DisplayName)),
 		ent.WithDisplayName(fmt.Sprintf("%s scope %s", teammateResourceType.DisplayName, resource.DisplayName)),
+	}
+	if !strings.HasPrefix(resource.GetId().GetResource(), adminOnlyScopePrefix) {
+		assigmentOptions = append(assigmentOptions, ent.WithGrantableTo(teammateResourceType))
 	}
 	rv = append(rv, ent.NewAssignmentEntitlement(resource, assignedEntitlement, assigmentOptions...))
 

@@ -938,6 +938,36 @@ func TestScopeBuilder_Revoke_ReadAfterWriteErrorKeepsCode(t *testing.T) {
 	}
 }
 
+// TestScopeBuilder_Entitlements_TeammatesScopesAreNotGrantable proves a
+// teammates.* scope is offered without a grantable principal type, while every
+// other scope keeps it, and that the entitlement is otherwise unchanged.
+func TestScopeBuilder_Entitlements_TeammatesScopesAreNotGrantable(t *testing.T) {
+	for _, c := range []struct {
+		scope        string
+		wantGrantees []string
+	}{
+		{"teammates.read", nil},
+		{"teammates.create", nil},
+		{"mail.send", []string{teammateResourceType.Id}},
+		{"teammates_other.read", []string{teammateResourceType.Id}},
+	} {
+		scopeRs, err := scopeResource(Scope(c.scope))
+		require.NoError(t, err)
+
+		ents, _, err := newScopeBuilder(nil).Entitlements(context.Background(), scopeRs, rs.SyncOpAttrs{})
+		require.NoError(t, err)
+		require.Len(t, ents, 1, c.scope)
+
+		var grantees []string
+		for _, rt := range ents[0].GetGrantableTo() {
+			grantees = append(grantees, rt.GetId())
+		}
+		require.Equal(t, c.wantGrantees, grantees, c.scope)
+		require.Equal(t, "scope:"+c.scope+":"+assignedEntitlement, ents[0].GetId(), c.scope)
+		require.Equal(t, teammateResourceType.DisplayName+" scope "+scopeRs.DisplayName, ents[0].GetDisplayName(), c.scope)
+	}
+}
+
 // A sub-account teammate is written and read back under the on-behalf-of that
 // found it, including when the stored subuser username is stale.
 func TestScopeBuilder_Revoke_SubaccountTeammateReadBackOnSameOnBehalfOf(t *testing.T) {
