@@ -28,11 +28,12 @@ New teammates are invited by email with optional scopes and admin permissions:
 
 ### Scopes
 
-Every permission scope SendGrid reports on a synced teammate appears in C1 as a grant, including the teammates of subusers unless **Ignore Subusers** is set. The list of scopes can change if you switch to an API key with different permissions. If SendGrid cannot return the API key's scopes, the sync fails and shows SendGrid's error.
+Every permission scope a teammate holds in SendGrid appears in C1 as a grant. Teammates of subusers are included unless **Ignore Subusers** is set. The list of scopes can change if you switch to an API key with different permissions.
 
-SendGrid adds these account and UI state flags to teammates automatically. They are not synced as scopes or grants: `2fa_exempt`, `2fa_required`, `sender_verification_eligible`, `sender_verification_legacy`, `signup.trigger_confirmation` and `ui.*`.
+These SendGrid state flags are not synced: `2fa_exempt`, `2fa_required`, `sender_verification_eligible`, `sender_verification_legacy`, `signup.trigger_confirmation` and `ui.*`.
 
-The `teammates.*` scopes come only with admin status in SendGrid, so they cannot be granted individually. An admin holds every scope, and SendGrid rejects removing a single scope from an admin, so revoking one scope from an admin fails until admin status is removed in SendGrid.
+* `teammates.*` scopes cannot be granted individually. To give a teammate these scopes, make them an admin in SendGrid.
+* A single scope cannot be revoked from an admin. Remove their admin status in SendGrid first.
 
 ## Gather SendGrid credentials 
 
