@@ -10,6 +10,8 @@ import (
 
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	rs "github.com/conductorone/baton-sdk/pkg/types/resource"
+	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
+	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -103,6 +105,19 @@ func resolveOnBehalfOfByParentID(ctx context.Context, client SendGridClient, par
 	return username, nil
 }
 
+// isUnexpectedTeammateParent reports whether a child List was called with a
+// parent that is not a teammate, logging it so the caller can return nothing.
+func isUnexpectedTeammateParent(ctx context.Context, parentResourceID *v2.ResourceId, childResourceType string) bool {
+	if parentResourceID.GetResourceType() == teammateResourceType.Id {
+		return false
+	}
+	ctxzap.Extract(ctx).Debug("baton-sendgrid: ignoring unexpected parent",
+		zap.String("resource_type", childResourceType),
+		zap.String("parent_resource_type", parentResourceID.GetResourceType()),
+	)
+	return true
+}
+
 // teammateResource builds a teammate resource. parentResourceID/subuserUsername
 // are empty for a parent-scope (global) teammate, or set to the owning
 // subuser's resource ID and username for a teammate that only exists inside
@@ -141,6 +156,8 @@ func teammateResource(user *models.Teammate, parentResourceID *v2.ResourceId, su
 	opts := []rs.ResourceOption{
 		rs.WithResourceProfile(profile),
 		rs.WithResourceStatus(v2.Status_RESOURCE_STATUS_ENABLED, ""),
+		// The scope List lists the scopes this teammate holds outside the floor.
+		rs.WithAnnotation(&v2.ChildResourceType{ResourceTypeId: scopeResourceType.Id}),
 	}
 	if parentResourceID != nil {
 		opts = append(opts, rs.WithParentResourceID(parentResourceID))

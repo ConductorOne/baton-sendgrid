@@ -23,7 +23,12 @@ const (
 	accessEntitlement = "access"
 
 	subuserUsernameSessionKeyPrefix = "teammate_subuser_username:"
-	teammateCoveredSessionKeyPrefix = "teammate_covered:"
+	// A teammate's coverage is the ID of the subuser it is emitted under, or
+	// teammateCoveredAtParent for a parent-scope teammate; the scope List reads
+	// the teammate under the same subuser. The key is not "teammate_covered:",
+	// where older builds store "1" for every teammate.
+	teammateCoveredSessionKeyPrefix = "teammate_coverage:"
+	teammateCoveredAtParent         = "parent"
 )
 
 type teammateBuilder struct {
@@ -91,7 +96,7 @@ func (u *teammateBuilder) listSubuserTeammates(ctx context.Context, parentResour
 	l := ctxzap.Extract(ctx)
 	subuserID := parentResourceID.GetResource()
 
-	subuserUsername, err := u.getSubuserUsername(ctx, opts, subuserID)
+	subuserUsername, err := getSubuserUsername(ctx, u.client, opts, subuserID)
 	if err != nil {
 		if status.Code(err) == codes.PermissionDenied {
 			l.Debug("baton-sendgrid: missing permission to resolve subuser, skipping its teammates", zap.String("subuser_id", subuserID), zap.Error(err))
@@ -111,7 +116,7 @@ func (u *teammateBuilder) listSubuserTeammates(ctx context.Context, parentResour
 
 	var rv []*v2.Resource
 	for _, tm := range teammates {
-		shouldEmit, err := u.shouldEmitTeammate(ctx, opts, tm.Username)
+		shouldEmit, err := u.shouldEmitTeammate(ctx, opts, tm.Username, subuserID)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -135,7 +140,7 @@ func (u *teammateBuilder) listSubuserTeammates(ctx context.Context, parentResour
 }
 
 // getSubuserUsername resolves a subuser's username from its numeric ID.
-func (u *teammateBuilder) getSubuserUsername(ctx context.Context, opts rs.SyncOpAttrs, subuserID string) (string, error) {
+func getSubuserUsername(ctx context.Context, client SendGridClient, opts rs.SyncOpAttrs, subuserID string) (string, error) {
 	key := subuserUsernameSessionKeyPrefix + subuserID
 	if opts.Session != nil {
 		if raw, found, err := opts.Session.Get(ctx, key); err == nil && found {
@@ -149,7 +154,7 @@ func (u *teammateBuilder) getSubuserUsername(ctx context.Context, opts rs.SyncOp
 	// connector's child List() for that subuser — so the cache lookup above
 	// should always hit in practice. This scan-based call only runs if that
 	// invariant is ever violated (e.g. no session configured).
-	username, err := u.client.GetSubuserUsernameByID(ctx, subuserID)
+	username, err := client.GetSubuserUsernameByID(ctx, subuserID)
 	if err != nil {
 		return "", err
 	}
@@ -161,6 +166,25 @@ func (u *teammateBuilder) getSubuserUsername(ctx context.Context, opts rs.SyncOp
 	return username, nil
 }
 
+// coveringSubuserUsername returns the on-behalf-of a teammate was emitted
+// under: the username of the subuser shouldEmitTeammate recorded, or "" for a
+// parent-scope teammate. A teammate with no record is parent-scope, since the
+// root List records nothing and a sub-account teammate is recorded before it
+// is emitted.
+func coveringSubuserUsername(ctx context.Context, client SendGridClient, opts rs.SyncOpAttrs, username string) (string, error) {
+	if opts.Session == nil {
+		return "", nil
+	}
+	raw, found, err := opts.Session.Get(ctx, teammateCoveredSessionKeyPrefix+username)
+	if err != nil {
+		return "", fmt.Errorf("baton-sendgrid: failed to read teammate coverage for %s: %w", username, err)
+	}
+	if !found || string(raw) == teammateCoveredAtParent {
+		return "", nil
+	}
+	return getSubuserUsername(ctx, client, opts, string(raw))
+}
+
 // shouldEmitTeammate decides whether a teammate discovered under a subuser
 // (via on-behalf-of) should be emitted as a resource for that subuser. It is
 // false when the teammate is already covered elsewhere in this sync: either
@@ -168,11 +192,17 @@ func (u *teammateBuilder) getSubuserUsername(ctx context.Context, opts rs.SyncOp
 // subuser), or because it was already emitted under an earlier subuser (a
 // teammate whose subuser_access spans a group of Subusers rather than a
 // single one).
-func (u *teammateBuilder) shouldEmitTeammate(ctx context.Context, opts rs.SyncOpAttrs, username string) (bool, error) {
+func (u *teammateBuilder) shouldEmitTeammate(ctx context.Context, opts rs.SyncOpAttrs, username string, subuserID string) (bool, error) {
+	// The recorded coverage is the decision itself, so a retried or resumed
+	// page emits the same teammates without checking them again.
 	key := teammateCoveredSessionKeyPrefix + username
 	if opts.Session != nil {
-		if _, found, err := opts.Session.Get(ctx, key); err == nil && found {
-			return false, nil
+		raw, found, err := opts.Session.Get(ctx, key)
+		if err != nil {
+			return false, fmt.Errorf("baton-sendgrid: failed to read teammate coverage for %s: %w", username, err)
+		}
+		if found {
+			return string(raw) == subuserID, nil
 		}
 	}
 
@@ -181,8 +211,15 @@ func (u *teammateBuilder) shouldEmitTeammate(ctx context.Context, opts rs.SyncOp
 		return false, err
 	}
 
+	// With parallel workers two subusers can both reach this point for the
+	// same teammate and both emit it; if its scopes differ per subuser, a
+	// scope grant can lack its entitlement for that sync.
 	if opts.Session != nil {
-		if err := opts.Session.Set(ctx, key, []byte("1")); err != nil {
+		coverage := subuserID
+		if existsAtParent {
+			coverage = teammateCoveredAtParent
+		}
+		if err := opts.Session.Set(ctx, key, []byte(coverage)); err != nil {
 			return false, fmt.Errorf("baton-sendgrid: failed to record teammate coverage for %s: %w", username, err)
 		}
 	}
@@ -254,9 +291,10 @@ func (u *teammateBuilder) Grants(ctx context.Context, resource *v2.Resource, opt
 			return nil, nil, fmt.Errorf("baton-sendgrid: failed to get teammate %s: %w", username, err)
 		}
 
+		var excluded []string
 		for _, scope := range specificTeammate.Scopes {
-			if _, ok := SendGridScopes[Scope(scope)]; !ok {
-				logger.Debug("baton-sendgrid: skipping unknown scope", zap.String("scope", scope))
+			if isTeammateNonGrantScope(Scope(scope)) {
+				excluded = append(excluded, scope)
 				continue
 			}
 			scopeRs, err := scopeResource(Scope(scope))
@@ -265,8 +303,16 @@ func (u *teammateBuilder) Grants(ctx context.Context, resource *v2.Resource, opt
 			}
 			rv = append(rv, grant.NewGrant(scopeRs, assignedEntitlement, resource.Id))
 		}
+		if len(excluded) > 0 {
+			logger.Debug("baton-sendgrid: excluding non-grantable scopes", zap.Strings("scopes", excluded))
+		}
 	}
 
+	// The scope List read this teammate's scopes under the same on-behalf-of,
+	// so each scope emitted above has an "assigned" entitlement unless it was
+	// granted between the two reads or the teammate was emitted under two
+	// subusers at once (see shouldEmitTeammate). The SDK reports such a grant
+	// as an aggregated warning; it affects only that sync.
 	return rv, &rs.SyncOpResults{NextPageToken: nextToken}, nil
 }
 

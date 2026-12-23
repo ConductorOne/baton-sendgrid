@@ -1,10 +1,17 @@
 package connector
 
+import (
+	"strings"
+)
+
 type Scope string
 
-// SendGridScopes is the set of known scopes for SendGrid.
-// Sendgrid does not provide an api to list scopes, so this list is manually
-// maintained from https://www.twilio.com/docs/sendgrid/api-reference/api-key-permissions
+// SendGridScopes is the floor of the scope resource catalog and the only part
+// guaranteed across API keys. scopeBuilder.List adds the GET /v3/scopes
+// response (the authenticating key's scopes) and, under each teammate, the
+// scopes that teammate holds; both depend on the key and the account. Grant
+// emission is not gated on any list: a live account reported billing.* on
+// teammates but not in GET /v3/scopes.
 var SendGridScopes = map[Scope]struct{}{
 	"access_settings.activity.read":             {},
 	"access_settings.whitelist.create":          {},
@@ -203,4 +210,31 @@ var SendGridScopes = map[Scope]struct{}{
 	"whitelabel.delete":                         {},
 	"whitelabel.read":                           {},
 	"whitelabel.update":                         {},
+}
+
+// teammateNonGrantScopes and teammateNonGrantPrefixes are the state flags
+// SendGrid adds to teammates automatically; they are not permissions an admin
+// assigns, so they are never emitted as grants or scope resources. Every other
+// scope a teammate holds is emitted as a grant.
+// https://www.twilio.com/docs/sendgrid/ui/account-and-settings/teammate-permissions
+var teammateNonGrantScopes = map[Scope]struct{}{
+	"2fa_exempt":                   {},
+	"2fa_required":                 {},
+	"sender_verification_eligible": {},
+	"sender_verification_legacy":   {},
+	"signup.trigger_confirmation":  {},
+}
+
+var teammateNonGrantPrefixes = []string{"ui."}
+
+func isTeammateNonGrantScope(scope Scope) bool {
+	if _, ok := teammateNonGrantScopes[scope]; ok {
+		return true
+	}
+	for _, prefix := range teammateNonGrantPrefixes {
+		if strings.HasPrefix(string(scope), prefix) {
+			return true
+		}
+	}
+	return false
 }
