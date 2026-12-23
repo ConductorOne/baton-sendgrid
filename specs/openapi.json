@@ -677,7 +677,7 @@
     },
     "responses": {
       "Error": {
-        "description": "Error. uhttp.WithErrorResponse decodes the body of every non-2xx response into CustomErr and joins the detail with the error uhttp maps from the HTTP status, so callers still read the gRPC code. A JSON body that matches neither envelope only loses the detail; a body that is not JSON is quoted in the message instead.",
+        "description": "Error. uhttp.WithErrorResponse decodes the body of every non-2xx response into CustomErr and joins the detail with the error uhttp maps from the HTTP status, so callers still read the gRPC code. A JSON object with neither envelope's fields only loses the detail. A body that is not sent as JSON, or does not decode, gives an error that says so; it can quote up to 256 characters of plain text, never a body sent as JSON or HTML markup.",
         "content": {
           "application/json": {
             "schema": {
