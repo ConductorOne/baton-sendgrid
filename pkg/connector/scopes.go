@@ -31,6 +31,7 @@ const (
 
 	// SendGrid assigns the scopes under this prefix only through admin status,
 	// so they are not grantable on their own.
+	// https://www.twilio.com/docs/sendgrid/ui/account-and-settings/teammate-permissions
 	adminOnlyScopePrefix = "teammates."
 )
 

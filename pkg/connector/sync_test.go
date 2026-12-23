@@ -309,7 +309,7 @@ func TestSync_RateLimitedTeammateReadsLoseNothing(t *testing.T) {
 
 // TestSync_AdminTeammatesScopeGrantResolves proves a teammates.* scope an
 // admin holds is still stored with its "assigned" entitlement and a resolved
-// grant, even though the entitlement is no longer grantable.
+// grant, even though the entitlement is not grantable.
 func TestSync_AdminTeammatesScopeGrantResolves(t *testing.T) {
 	api := newOffCatalogSendGrid()
 	api.scopes = append(api.scopes, "teammates.read")

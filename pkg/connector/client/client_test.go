@@ -185,9 +185,8 @@ func TestDoRequest_RateLimitAndServerErrors_JoinVendorDetailPreservingGrpcCode(t
 }
 
 // TestDoRequest_ErrorSurface proves what each failing status gives the caller
-// through the real client: the gRPC code uhttp maps from the HTTP status, the
-// vendor's own words from either envelope, and never a complaint about
-// decoding the error body into the success type.
+// through the real client: the gRPC code uhttp maps from the HTTP status, and
+// the vendor's own words from either envelope or a plain text body.
 func TestDoRequest_ErrorSurface(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -214,8 +213,31 @@ func TestDoRequest_ErrorSurface(t *testing.T) {
 			require.Equal(t, tc.wantCode, status.Code(err))
 			require.Contains(t, err.Error(), tc.wantDetail)
 			require.NotContains(t, err.Error(), ".json")
-			require.NotContains(t, err.Error(), "models.ScopesResponse", "an error body is never a decode failure of the success type")
-			require.Zero(t, res.Scopes, "an error-status body never populates the success target")
+		})
+	}
+}
+
+// TestGetSubusers_ErrorBodyIsNotADecodeFailure proves a 401 reaches the caller
+// with the vendor's message and no decode complaint. GetSubusers decodes into a
+// slice, which SendGrid's error object cannot fill, so its decoder does fail.
+func TestGetSubusers_ErrorBodyIsNotADecodeFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"fielded", `{"errors":[{"field":null,"message":"authorization required"}]}`},
+		{"flat", `{"message":"authorization required"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestClient(t, http.StatusUnauthorized, tc.body)
+
+			subusers, _, err := c.GetSubusers(context.Background(), &pagination.Token{})
+
+			require.Error(t, err)
+			require.Equal(t, codes.Unauthenticated, status.Code(err))
+			require.Contains(t, err.Error(), "authorization required")
+			require.NotContains(t, err.Error(), "unmarshal")
+			require.Empty(t, subusers)
 		})
 	}
 }
