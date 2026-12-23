@@ -2,10 +2,8 @@ package client
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -63,19 +61,20 @@ func (c CustomErrField) Error() string {
 	return fmt.Sprintf("field: %s, message: %s", c.Field, c.Message)
 }
 
-// CustomErr binds both error envelopes the SendGrid API returns: the fielded
-// {"errors":[...]} array and the flat {"message": "..."}.
+// CustomErr is the uhttp.ErrorResponse for SendGrid. It binds both error
+// envelopes the API returns: the fielded {"errors":[...]} array and the flat
+// {"message": "..."}.
 type CustomErr struct {
-	Message string           `json:"message"` // flat envelope: {"message": "..."}
-	Errors  []CustomErrField `json:"errors"`
+	FlatMessage string           `json:"message"` // flat envelope: {"message": "..."}
+	Errors      []CustomErrField `json:"errors"`
 }
 
-// Error renders the vendor detail as one line: the flat message first (when
+// Message renders the vendor detail as one line: the flat message first (when
 // present), then each fielded entry. It is "" when neither is set.
-func (c CustomErr) Error() string {
+func (c CustomErr) Message() string {
 	msgs := make([]string, 0, len(c.Errors)+1)
-	if c.Message != "" {
-		msgs = append(msgs, c.Message)
+	if c.FlatMessage != "" {
+		msgs = append(msgs, c.FlatMessage)
 	}
 	for _, e := range c.Errors {
 		msgs = append(msgs, e.Error())
@@ -458,11 +457,6 @@ func (h *SendGridClient) doRequest(
 	body interface{},
 	extraOpts ...uhttp.RequestOption,
 ) error {
-	var (
-		resp *http.Response
-		err  error
-	)
-
 	reqOpts := []uhttp.RequestOption{
 		uhttp.WithHeader(AuthHeaderName, fmt.Sprintf("Bearer %s", h.apiKey)),
 		uhttp.WithJSONBody(body),
@@ -479,59 +473,17 @@ func (h *SendGridClient) doRequest(
 		return err
 	}
 
-	resp, err = h.httpClient.Do(req)
+	// A CustomErr per request, since the option decodes into it and a reused
+	// one would keep the previous response's detail. Callers that expect no
+	// response body pass a nil res and get no success decoding.
+	doOpts := []uhttp.DoOption{uhttp.WithErrorResponse(&CustomErr{})}
+	if res != nil {
+		doOpts = append(doOpts, uhttp.WithJSONResponse(res))
+	}
+
+	resp, err := h.httpClient.Do(req, doOpts...)
 	if resp != nil {
 		defer resp.Body.Close()
 	}
-
-	if resp == nil {
-		return err
-	}
-
-	// uhttp.BaseHttpClient.Do re-buffers the body, so it can be read here on
-	// every status. No DoOption is passed: WithResponse would decode error
-	// bodies into res and drop decode errors on non-2xx responses.
-	respBody, readErr := io.ReadAll(resp.Body)
-	if readErr != nil {
-		return withDetail(err, fmt.Errorf("reading response body: %w", readErr))
-	}
-
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		if res != nil && len(respBody) == 0 {
-			// An empty body where JSON is expected is an error, never an
-			// empty result that would read as "no teammates" or "no scopes".
-			return withDetail(err, errors.New("empty response body where JSON was expected"))
-		}
-		// Callers that expect no response body pass a nil res; decoding into
-		// nil fails on any body, so it is skipped.
-		if res != nil {
-			if unmarshalErr := json.Unmarshal(respBody, res); unmarshalErr != nil {
-				return withDetail(err, fmt.Errorf("decoding response into %T: %w", res, unmarshalErr))
-			}
-		}
-		if err != nil {
-			return err
-		}
-		return nil
-	}
-
-	// err already carries the gRPC code uhttp maps from the HTTP status
-	// (uhttp.GrpcCodeFromHTTPStatus): append the vendor detail to it rather
-	// than replacing it, so callers can check status.Code(err). An unparseable
-	// error body only loses the detail.
-	var cErr CustomErr
-	_ = json.Unmarshal(respBody, &cErr)
-	if s := cErr.Error(); s != "" {
-		return withDetail(err, errors.New(s))
-	}
 	return err
-}
-
-// withDetail appends detail to err on one line. err stays wrapped, so
-// status.Code still reads its gRPC code; a nil err yields detail alone.
-func withDetail(err error, detail error) error {
-	if err == nil {
-		return detail
-	}
-	return fmt.Errorf("%w: %w", err, detail)
 }

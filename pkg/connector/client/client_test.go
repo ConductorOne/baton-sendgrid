@@ -4,11 +4,14 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/conductorone/baton-sendgrid/pkg/connector/models"
 
+	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"github.com/stretchr/testify/require"
@@ -22,10 +25,20 @@ import (
 type errorSurfaceHandler struct {
 	status int
 	body   string
+	// contentType defaults to application/json.
+	contentType string
+	header      http.Header
 }
 
 func (h *errorSurfaceHandler) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
+	for k, v := range h.header {
+		w.Header()[k] = v
+	}
+	contentType := h.contentType
+	if contentType == "" {
+		contentType = "application/json"
+	}
+	w.Header().Set("Content-Type", contentType)
 	w.WriteHeader(h.status)
 	if h.body != "" {
 		_, _ = w.Write([]byte(h.body))
@@ -38,7 +51,13 @@ func (h *errorSurfaceHandler) ServeHTTP(w http.ResponseWriter, _ *http.Request) 
 func newTestClient(t *testing.T, status int, body string) *SendGridClient {
 	t.Helper()
 
-	srv := httptest.NewServer(&errorSurfaceHandler{status: status, body: body})
+	return newTestClientFor(t, &errorSurfaceHandler{status: status, body: body})
+}
+
+func newTestClientFor(t *testing.T, h *errorSurfaceHandler) *SendGridClient {
+	t.Helper()
+
+	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 
 	ctx := ctxzap.ToContext(context.Background(), zap.NewNop())
@@ -97,7 +116,7 @@ func TestDoRequest_2xxUndecodableBody_WrappedErrorNotSilentEmpty(t *testing.T) {
 	err := c.doRequest(context.Background(), http.MethodGet, c.getUrl(ScopesEndpoint), &res, nil)
 
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "decoding response into")
+	require.Contains(t, err.Error(), "failed to unmarshal json response: invalid character")
 }
 
 // TestDoRequest_2xxEmptyBodyWithDecodeTarget_WrappedErrorNotSilentEmpty
@@ -110,7 +129,7 @@ func TestDoRequest_2xxEmptyBodyWithDecodeTarget_WrappedErrorNotSilentEmpty(t *te
 	err := c.doRequest(context.Background(), http.MethodGet, c.getUrl(ScopesEndpoint), &res, nil)
 
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "empty response body where JSON was expected")
+	require.Contains(t, err.Error(), "failed to unmarshal json response: unexpected end of JSON input")
 	require.Equal(t, models.ScopesResponse{}, res, "zero-valued target on the empty-body error")
 }
 
@@ -165,15 +184,106 @@ func TestDoRequest_RateLimitAndServerErrors_JoinVendorDetailPreservingGrpcCode(t
 	}
 }
 
+// TestDoRequest_ErrorSurface proves what each failing status gives the caller
+// through the real client: the gRPC code uhttp maps from the HTTP status, the
+// vendor's own words from either envelope, and never a complaint about
+// decoding the error body into the success type.
+func TestDoRequest_ErrorSurface(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		status      int
+		body        string
+		contentType string
+		wantCode    codes.Code
+		wantDetail  string
+	}{
+		{"401 flat", http.StatusUnauthorized, `{"message":"authorization required"}`, "", codes.Unauthenticated, "authorization required"},
+		{"403 fielded", http.StatusForbidden, `{"errors":[{"field":"scopes","message":"access forbidden"}]}`, "", codes.PermissionDenied, "field: scopes, message: access forbidden"},
+		{"404 fielded null field", http.StatusNotFound, `{"errors":[{"field":null,"message":"teammate does not exist"}]}`, "", codes.NotFound, "teammate does not exist"},
+		{"429 flat", http.StatusTooManyRequests, `{"message":"too many requests"}`, "", codes.Unavailable, "too many requests"},
+		{"503 fielded", http.StatusServiceUnavailable, `{"errors":[{"field":null,"message":"service unavailable"}]}`, "", codes.Unavailable, "service unavailable"},
+		{"403 non-JSON body", http.StatusForbidden, "access denied by the edge", "text/plain", codes.PermissionDenied, "access denied by the edge"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestClientFor(t, &errorSurfaceHandler{status: tc.status, body: tc.body, contentType: tc.contentType})
+
+			var res models.ScopesResponse
+			err := c.doRequest(context.Background(), http.MethodGet, c.getUrl(ScopesEndpoint), &res, nil)
+
+			require.Error(t, err)
+			require.Equal(t, tc.wantCode, status.Code(err))
+			require.Contains(t, err.Error(), tc.wantDetail)
+			require.NotContains(t, err.Error(), ".json")
+			require.NotContains(t, err.Error(), "models.ScopesResponse", "an error body is never a decode failure of the success type")
+			require.Zero(t, res.Scopes, "an error-status body never populates the success target")
+		})
+	}
+}
+
+// TestDoRequest_RateLimitDetail proves the rate-limit description the SDK
+// reads from the vendor's headers reaches the caller on the status, which is
+// what the syncer waits on before it retries.
+func TestDoRequest_RateLimitDetail(t *testing.T) {
+	resetAt := time.Now().Add(42 * time.Second).Unix()
+	for _, tc := range []struct {
+		name       string
+		status     int
+		header     http.Header
+		wantStatus v2.RateLimitDescription_Status
+		wantLimit  int64
+	}{
+		{
+			name:   "429 with the vendor's counters",
+			status: http.StatusTooManyRequests,
+			header: http.Header{
+				"X-Ratelimit-Limit":     {"600"},
+				"X-Ratelimit-Remaining": {"0"},
+				"X-Ratelimit-Reset":     {strconv.FormatInt(resetAt, 10)},
+			},
+			wantStatus: v2.RateLimitDescription_STATUS_OVERLIMIT,
+			wantLimit:  600,
+		},
+		{
+			name:       "503 with Retry-After",
+			status:     http.StatusServiceUnavailable,
+			header:     http.Header{"Retry-After": {"42"}},
+			wantStatus: v2.RateLimitDescription_STATUS_UNSPECIFIED,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestClientFor(t, &errorSurfaceHandler{status: tc.status, body: `{"message":"slow down"}`, header: tc.header})
+
+			var res models.ScopesResponse
+			err := c.doRequest(context.Background(), http.MethodGet, c.getUrl(ScopesEndpoint), &res, nil)
+
+			require.Error(t, err)
+			st, ok := status.FromError(err)
+			require.True(t, ok)
+			var rl *v2.RateLimitDescription
+			for _, d := range st.Details() {
+				if got, isRL := d.(*v2.RateLimitDescription); isRL {
+					rl = got
+				}
+			}
+			require.NotNil(t, rl, "the status carries no rate-limit description")
+			require.Equal(t, tc.wantStatus, rl.GetStatus())
+			require.Equal(t, tc.wantLimit, rl.GetLimit())
+			require.Zero(t, rl.GetRemaining())
+			require.WithinDuration(t, time.Unix(resetAt, 0), rl.GetResetAt().AsTime(), 5*time.Second)
+			require.Contains(t, err.Error(), "slow down", "the vendor detail survives next to the description")
+		})
+	}
+}
+
 func TestCustomErr_ErrorRendering(t *testing.T) {
-	require.Equal(t, "", CustomErr{}.Error())
-	require.Equal(t, "flat only", CustomErr{Message: "flat only"}.Error())
-	require.Equal(t, "unauthorized", CustomErr{Errors: []CustomErrField{{Message: "unauthorized"}}}.Error(), "an empty field is omitted")
-	require.Equal(t, "access forbidden", CustomErr{Errors: []CustomErrField{{Field: "null", Message: "access forbidden"}}}.Error(), `a "null" field is omitted`)
+	require.Equal(t, "", CustomErr{}.Message())
+	require.Equal(t, "flat only", CustomErr{FlatMessage: "flat only"}.Message())
+	require.Equal(t, "unauthorized", CustomErr{Errors: []CustomErrField{{Message: "unauthorized"}}}.Message(), "an empty field is omitted")
+	require.Equal(t, "access forbidden", CustomErr{Errors: []CustomErrField{{Field: "null", Message: "access forbidden"}}}.Message(), `a "null" field is omitted`)
 	require.Equal(t,
 		"field: a, message: one; field: b, message: two",
-		CustomErr{Errors: []CustomErrField{{Field: "a", Message: "one"}, {Field: "b", Message: "two"}}}.Error())
-	require.True(t, strings.Contains(CustomErr{Message: "m", Errors: []CustomErrField{{Field: "f", Message: "g"}}}.Error(), "; "))
+		CustomErr{Errors: []CustomErrField{{Field: "a", Message: "one"}, {Field: "b", Message: "two"}}}.Message())
+	require.True(t, strings.Contains(CustomErr{FlatMessage: "m", Errors: []CustomErrField{{Field: "f", Message: "g"}}}.Message(), "; "))
 }
 
 // GetScopes keeps the gRPC code of a failed GET /v3/scopes, which
@@ -196,7 +306,7 @@ func TestGetScopes_ErrorStatusKeepsGrpcCode(t *testing.T) {
 
 		require.Error(t, err, tc.status)
 		require.Equal(t, tc.code, status.Code(err), tc.status)
-		require.NotContains(t, err.Error(), "\n", "the error renders on one line")
+		require.Len(t, strings.Split(err.Error(), "\n"), 2, "the status line and the vendor detail, nothing else")
 		require.NotContains(t, err.Error(), "field: null", tc.status)
 		require.NotContains(t, err.Error(), "scopes", "the caller names the request once")
 		require.Empty(t, scopes, tc.status)
