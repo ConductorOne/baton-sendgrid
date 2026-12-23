@@ -197,7 +197,11 @@ func (u *teammateBuilder) shouldEmitTeammate(ctx context.Context, opts rs.SyncOp
 	// page emits the same teammates without checking them again.
 	key := teammateCoveredSessionKeyPrefix + username
 	if opts.Session != nil {
-		if raw, found, err := opts.Session.Get(ctx, key); err == nil && found {
+		raw, found, err := opts.Session.Get(ctx, key)
+		if err != nil {
+			return false, fmt.Errorf("baton-sendgrid: failed to read teammate coverage for %s: %w", username, err)
+		}
+		if found {
 			return string(raw) == subuserID, nil
 		}
 	}

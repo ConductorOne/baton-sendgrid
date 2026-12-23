@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"testing"
@@ -640,4 +641,60 @@ func TestTeammateBuilder_List_RetriedSubuserPageEmitsTheSameTeammates(t *testing
 	rv, _, err := tb.List(ctx, sub2, opts)
 	require.NoError(t, err)
 	require.Empty(t, rv)
+}
+
+// flakySessionStore fails the first read of each key in failOnce, as a session
+// store that loses a read in the middle of a sync.
+type flakySessionStore struct {
+	*fakeSessionStore
+
+	failOnce map[string]bool
+}
+
+func (f *flakySessionStore) Get(ctx context.Context, key string, opts ...sessions.SessionStoreOption) ([]byte, bool, error) {
+	if f.failOnce[key] {
+		delete(f.failOnce, key)
+		return nil, false, errors.New("session read failed")
+	}
+	return f.fakeSessionStore.Get(ctx, key, opts...)
+}
+
+// TestTeammateBuilder_List_CoverageReadErrorEmitsNothingTwice proves a failed
+// coverage read fails the List instead of passing for "not recorded yet",
+// which would emit the teammate under a second subuser and move its coverage
+// there, and that the retried List reads the coverage the first subuser wrote.
+func TestTeammateBuilder_List_CoverageReadErrorEmitsNothingTwice(t *testing.T) {
+	ctx := ctxzap.ToContext(context.Background(), zap.NewNop())
+	shared := []*models.Teammate{{Username: "local-1", Email: "local-1@example.com"}}
+	client := &fakeSendGridClient{
+		subusers: []models.Subuser{
+			{Id: 1, Username: "sub1", Email: "sub1@example.com"},
+			{Id: 2, Username: "sub2", Email: "sub2@example.com"},
+		},
+		subuserTeammates: map[string][]*models.Teammate{"sub1": shared, "sub2": shared},
+	}
+	tb := newTeammateBuilder(client, true)
+	store := &flakySessionStore{fakeSessionStore: newFakeSessionStore(), failOnce: map[string]bool{}}
+	opts := rs.SyncOpAttrs{Session: store}
+
+	sub1, err := rs.NewResourceID(subuserResourceType, 1)
+	require.NoError(t, err)
+	sub2, err := rs.NewResourceID(subuserResourceType, 2)
+	require.NoError(t, err)
+
+	rv, _, err := tb.List(ctx, sub1, opts)
+	require.NoError(t, err)
+	require.Len(t, rv, 1)
+	require.Equal(t, "local-1", rv[0].Id.Resource)
+
+	store.failOnce[teammateCoveredSessionKeyPrefix+"local-1"] = true
+	rv, _, err = tb.List(ctx, sub2, opts)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "baton-sendgrid: failed to read teammate coverage for local-1")
+	require.Empty(t, rv, "no teammate is emitted under the second subuser")
+
+	rv, _, err = tb.List(ctx, sub2, opts)
+	require.NoError(t, err)
+	require.Empty(t, rv, "the retry reads the recorded coverage")
+	require.Equal(t, "1", string(store.data[teammateCoveredSessionKeyPrefix+"local-1"]), "the coverage still points at the first subuser")
 }
