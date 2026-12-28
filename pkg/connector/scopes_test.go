@@ -583,10 +583,10 @@ func TestScopeBuilder_List_TeammateReadErrors(t *testing.T) {
 }
 
 // droppingScopeFake keeps each teammate's scopes and admin status per
-// on-behalf-of, as SendGrid does. SetTeammateScopes stores the list without the
-// scopes in ignored, keeps the scopes in kept and, with adminKeepsScopes, every
-// scope of an admin, and still succeeds, which is how SendGrid answers a scope
-// change it does not apply.
+// on-behalf-of, as SendGrid does. SetTeammateScopes always succeeds. It drops
+// the scopes in ignored, as SendGrid was seen to do with scopes it does not
+// assign to non-admins. Keeping the scopes in kept and, with adminKeepsScopes,
+// every scope of an admin simulates a possible answer, not one seen.
 type droppingScopeFake struct {
 	fakeSendGridClient
 
