@@ -375,4 +375,8 @@ func TestListPageLimits(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "500", h.limits["/v3/subusers"])
 	require.Equal(t, "500", h.limits["/v3/teammates/pending"])
+
+	_, _, err = c.GetTeammatesSubAccess(ctx, "alice", &pagination.Token{}, "")
+	require.NoError(t, err)
+	require.Equal(t, "500", h.limits["/v3/teammates/alice/subuser_access"])
 }
