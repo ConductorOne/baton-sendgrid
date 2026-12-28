@@ -34,7 +34,7 @@ These SendGrid state flags are not synced: `2fa_exempt`, `2fa_required`, `sender
 
 * `teammates.*` scopes cannot be granted individually. To give a teammate these scopes, make them an admin in SendGrid.
 * A single scope cannot be revoked from an admin. Remove their admin status in SendGrid first.
-* Each scope change replaces the teammate's full scope list. If two changes to the same teammate overlap, one can undo the other even though both report success. The next sync shows which scopes were kept.
+* Each scope change replaces the teammate's full scope list. If two changes to the same teammate overlap, one can undo the other even though both report success. A later sync shows which scopes were kept.
 
 ## Gather SendGrid credentials 
 
