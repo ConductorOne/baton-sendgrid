@@ -248,6 +248,15 @@ func (r *scopeBuilder) Revoke(ctx context.Context, g *v2.Grant) (annotations.Ann
 
 	err = r.client.SetTeammateScopes(ctx, sgclient.Username(principalUsername), teammate.Scopes, teammate.IsAdmin, sgclient.OnBehalfOf(onBehalfOf))
 	if err != nil {
+		// Observed: SendGrid answers 400 when a scope is removed from an admin.
+		if teammate.IsAdmin && status.Code(err) == codes.InvalidArgument {
+			return nil, fmt.Errorf(
+				"baton-sendgrid: SendGrid rejected removing scope %s from teammate %s: admins hold every scope, so remove the teammate's admin status first: %w",
+				scopeToRemove,
+				principalUsername,
+				err,
+			)
+		}
 		return nil, err
 	}
 

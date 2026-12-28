@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -851,6 +852,50 @@ func TestScopeBuilder_Revoke_AdminTeammate(t *testing.T) {
 		} else {
 			require.NoError(t, err)
 			require.Equal(t, []string{"user.profile.read"}, client.scopesBy[key])
+		}
+	}
+}
+
+// SendGrid answers 400 to a scope removal on an admin. Revoke keeps the code
+// and SendGrid's message and says that admin status must be removed first. The
+// same 400 on a non-admin, or another code on an admin, gets no hint.
+func TestScopeBuilder_Revoke_RejectedWrite(t *testing.T) {
+	for _, c := range []struct {
+		isAdmin    bool
+		httpStatus int
+		code       codes.Code
+		wantHint   bool
+	}{
+		{true, http.StatusBadRequest, codes.InvalidArgument, true},
+		{false, http.StatusBadRequest, codes.InvalidArgument, false},
+		{true, http.StatusForbidden, codes.PermissionDenied, false},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodPatch {
+				w.WriteHeader(c.httpStatus)
+				_, _ = w.Write([]byte(`{"errors":[{"field":"scopes","message":"rejected by vendor"}]}`))
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"username":"alice@example.com","is_admin":%t,"scopes":["mail.send"]}`, c.isAdmin)
+		}))
+		ctx := ctxzap.ToContext(context.Background(), zap.NewNop())
+		client, err := sgclient.NewClient(ctx, srv.URL, "test-api-key")
+		require.NoError(t, err)
+
+		_, err = newScopeBuilder(client).Revoke(ctx, &v2.Grant{
+			Principal:   teammatePrincipal(t),
+			Entitlement: scopeEntitlementFor(t, "mail.send"),
+		})
+		srv.Close()
+
+		require.Equal(t, c.code, status.Code(err), err)
+		require.Contains(t, err.Error(), "rejected by vendor")
+		if c.wantHint {
+			require.Contains(t, err.Error(), "removing scope mail.send from teammate alice@example.com")
+			require.Contains(t, err.Error(), "remove the teammate's admin status first")
+		} else {
+			require.NotContains(t, err.Error(), "admin status")
 		}
 	}
 }
