@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"testing"
@@ -10,10 +11,14 @@ import (
 	"github.com/conductorone/baton-sendgrid/pkg/connector/models"
 
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
+	"github.com/conductorone/baton-sdk/pkg/annotations"
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	rs "github.com/conductorone/baton-sdk/pkg/types/resource"
 	"github.com/conductorone/baton-sdk/pkg/types/sessions"
+	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -86,6 +91,22 @@ type fakeSendGridClient struct {
 
 	subAccess    []*models.TeammateSubuser
 	subAccessErr error
+
+	// scopes/scopesErr drive GetScopes (the v3/scopes catalog fetch).
+	scopes    []string
+	scopesErr error
+
+	// teammateScopes drives GetSpecificTeammate's scope payload; when it is
+	// nil the teammate is looked up in globalTeammates.
+	teammateScopes []string
+}
+
+// GetScopes backs scopeBuilder.List's catalog fetch.
+func (f *fakeSendGridClient) GetScopes(_ context.Context) ([]string, error) {
+	if f.scopesErr != nil {
+		return nil, f.scopesErr
+	}
+	return f.scopes, nil
 }
 
 func (f *fakeSendGridClient) GetTeammatesSubAccess(_ context.Context, _ sgclient.Username, pToken *pagination.Token, _ sgclient.OnBehalfOf) ([]*models.TeammateSubuser, string, error) {
@@ -120,7 +141,16 @@ func (f *fakeSendGridClient) GetSubuserUsernameByID(_ context.Context, subuserID
 // GetSpecificTeammate backs isParentScopeTeammate's dedup check: onBehalfOf
 // "" means "does this username exist at parent scope", answered against
 // globalTeammates, mirroring the real API's 404-for-missing behavior.
+// teammateScopes, when non-nil, overrides the scope payload (and the username
+// is echoed from the request). When it is unset the teammate is looked up in
+// globalTeammates.
 func (f *fakeSendGridClient) GetSpecificTeammate(_ context.Context, username sgclient.Username, onBehalfOf sgclient.OnBehalfOf) (*models.TeammateScope, error) {
+	if f.teammateScopes != nil {
+		return &models.TeammateScope{
+			Teammate: models.Teammate{Username: string(username)},
+			Scopes:   f.teammateScopes,
+		}, nil
+	}
 	for _, tm := range f.globalTeammates {
 		if tm.Username == string(username) {
 			return &models.TeammateScope{Teammate: *tm}, nil
@@ -364,4 +394,307 @@ func TestTeammateBuilder_Grants_SkipScopeResourceType(t *testing.T) {
 	_, _, err = tb.Grants(ctx, res, rs.SyncOpAttrs{})
 	require.NoError(t, err)
 	require.True(t, inScope.called, "scope lookup must run when scope is in the sync filter")
+}
+
+// logCapture is a minimal in-memory zapcore.Core recording every entry with
+// its fields, so tests can assert on the Debug logs the builder emits
+// (zaptest/observer is not vendored in this repo).
+type logEntry struct {
+	level   zapcore.Level
+	message string
+	fields  *zapcore.MapObjectEncoder
+}
+
+type logCapture struct {
+	zapcore.LevelEnabler
+	entries []logEntry
+}
+
+func (c *logCapture) Enabled(_ zapcore.Level) bool { return true }
+func (c *logCapture) With(_ []zapcore.Field) zapcore.Core {
+	return c
+}
+func (c *logCapture) Check(ent zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	return ce.AddCore(ent, c)
+}
+func (c *logCapture) Write(ent zapcore.Entry, fields []zapcore.Field) error {
+	m := zapcore.NewMapObjectEncoder()
+	for _, f := range fields {
+		f.AddTo(m)
+	}
+	c.entries = append(c.entries, logEntry{level: ent.Level, message: ent.Message, fields: m})
+	return nil
+}
+func (c *logCapture) Sync() error { return nil }
+
+// TestTeammateBuilder_Grants_EmitsEveryReportedScope proves every scope
+// SendGrid reports on a teammate yields a grant, including email_testing
+// (absent from the static floor and the fixture's GET /v3/scopes list) and
+// billing.create (in the floor, absent from that list).
+func TestTeammateBuilder_Grants_EmitsEveryReportedScope(t *testing.T) {
+	logs := &logCapture{LevelEnabler: zapcore.DebugLevel}
+	ctx := ctxzap.ToContext(context.Background(), zap.New(logs))
+
+	reported := []string{
+		"sso.settings.read", "sso.settings.update",
+		"teammates.read", "teammates.update",
+		"mail_settings.read",
+		"asm.groups.suppressions.read",
+		"tracking_settings.read",
+		"user.profile",
+		"design_library.read",
+		"partner_settings.read",
+		"ips.read",
+		"email_testing",
+		"marketing.read",
+		"recipients.erasejob.read",
+		"messages.read",
+		"billing.create",
+	}
+	client := &fakeSendGridClient{
+		teammateScopes: reported,
+		// Deliberately narrow live catalog: none of the reported scopes above
+		// is required to be in it — grant emission is gated by nothing.
+		scopes: []string{"alerts.read", "mail.send"},
+	}
+
+	resource, err := teammateResource(&models.Teammate{Username: "audited-admin", Email: "audited-admin@example.com"}, nil, "")
+	require.NoError(t, err)
+
+	tb := newTeammateBuilder(client, false)
+	grants, _, err := tb.Grants(ctx, resource, rs.SyncOpAttrs{PageToken: pagination.Token{}})
+	require.NoError(t, err)
+
+	require.Len(t, grants, len(reported), "one grant per reported scope")
+
+	emitted := make(map[string]struct{}, len(grants))
+	for _, g := range grants {
+		scopeID := g.GetEntitlement().GetResource().GetId().GetResource()
+		emitted[scopeID] = struct{}{}
+		require.Equal(t, scopeResourceType.Id, g.GetEntitlement().GetResource().GetId().GetResourceType())
+	}
+	for _, scope := range reported {
+		require.Contains(t, emitted, scope, "scope %s must be emitted as a grant", scope)
+	}
+	require.Contains(t, emitted, "email_testing", "scope absent from both the floor and the live list must still be emitted")
+
+	for _, e := range logs.entries {
+		require.NotEqual(t, "baton-sendgrid: skipping unknown scope", e.message, "no reported scope is skipped")
+	}
+}
+
+// TestTeammateBuilder_Grants_ExcludesPseudoFlags proves the only scopes not
+// emitted are the non-grantable state flags, logged once per teammate at
+// Debug.
+func TestTeammateBuilder_Grants_ExcludesPseudoFlags(t *testing.T) {
+	logs := &logCapture{LevelEnabler: zapcore.DebugLevel}
+	ctx := ctxzap.ToContext(context.Background(), zap.New(logs))
+
+	client := &fakeSendGridClient{
+		teammateScopes: []string{
+			"2fa_exempt",
+			"2fa_required",
+			"sender_verification_eligible",
+			"sender_verification_legacy",
+			"signup.trigger_confirmation",
+			"ui.read",
+			"mail.send",
+		},
+	}
+
+	resource, err := teammateResource(&models.Teammate{Username: "flagged", Email: "flagged@example.com"}, nil, "")
+	require.NoError(t, err)
+
+	tb := newTeammateBuilder(client, false)
+	grants, _, err := tb.Grants(ctx, resource, rs.SyncOpAttrs{PageToken: pagination.Token{}})
+	require.NoError(t, err)
+
+	require.Len(t, grants, 1, "exactly one grantable scope in the fixture")
+	require.Equal(t, "mail.send", grants[0].GetEntitlement().GetResource().GetId().GetResource())
+
+	const exclusionMsg = "baton-sendgrid: excluding non-grantable scopes"
+	var exclusionEntries []logEntry
+	for _, e := range logs.entries {
+		if e.message == exclusionMsg {
+			exclusionEntries = append(exclusionEntries, e)
+		}
+	}
+	require.Len(t, exclusionEntries, 1, "exactly one exclusion Debug line per teammate")
+
+	raw, ok := exclusionEntries[0].fields.Fields["scopes"].([]interface{})
+	require.True(t, ok, "exclusion log must carry the scopes field, got %v", exclusionEntries[0].fields.Fields)
+	scopes := make([]string, 0, len(raw))
+	for _, v := range raw {
+		s, ok := v.(string)
+		require.True(t, ok, "scopes entries must be strings, got %v", v)
+		scopes = append(scopes, s)
+	}
+	require.Equal(t,
+		[]string{"2fa_exempt", "2fa_required", "sender_verification_eligible", "sender_verification_legacy", "signup.trigger_confirmation", "ui.read"},
+		scopes)
+}
+
+// TestTeammateBuilder_List_ReturnsOnlyTeammates proves both teammate Lists
+// return only teammates, each declaring scope as its child type, and read no
+// teammate's scopes: the root List makes no detail read and the subuser List
+// only the parent-scope check.
+func TestTeammateBuilder_List_ReturnsOnlyTeammates(t *testing.T) {
+	client := newCatalogFake()
+	tb := newTeammateBuilder(client, false)
+	sub1, err := rs.NewResourceID(subuserResourceType, 1)
+	require.NoError(t, err)
+	session := newFakeSessionStore()
+
+	rv := drainTeammateList(t, tb, nil, session)
+	rv = append(rv, drainTeammateList(t, tb, sub1, session)...)
+
+	var ids []string
+	for _, r := range rv {
+		require.Equal(t, teammateResourceType.Id, r.Id.ResourceType)
+		child := &v2.ChildResourceType{}
+		annos := annotations.Annotations(r.Annotations)
+		ok, err := annos.Pick(child)
+		require.NoError(t, err)
+		require.True(t, ok, r.Id.Resource)
+		require.Equal(t, scopeResourceType.Id, child.GetResourceTypeId())
+		ids = append(ids, r.Id.Resource)
+	}
+	require.Equal(t, []string{"admin-1", "local-1"}, ids)
+	require.Equal(t, []string{catalogKey("", "admin-1"), catalogKey("", "local-1")}, client.detailCalls)
+}
+
+// onePageFake lists every teammate of a subuser on one page and fails the
+// parent-scope check of the usernames in failOnce the first time only.
+type onePageFake struct {
+	fakeSendGridClient
+	failOnce map[string]bool
+	checks   []string
+}
+
+func (f *onePageFake) GetTeammates(_ context.Context, pToken *pagination.Token, onBehalfOf sgclient.OnBehalfOf) ([]*models.Teammate, string, error) {
+	if pToken.Token != "" {
+		return nil, "", nil
+	}
+	list := f.subuserTeammates[string(onBehalfOf)]
+	return list, strconv.Itoa(len(list)), nil
+}
+
+func (f *onePageFake) GetSpecificTeammate(ctx context.Context, username sgclient.Username, onBehalfOf sgclient.OnBehalfOf) (*models.TeammateScope, error) {
+	if onBehalfOf == "" {
+		f.checks = append(f.checks, string(username))
+		if f.failOnce[string(username)] {
+			delete(f.failOnce, string(username))
+			return nil, status.Error(codes.Unavailable, "503 Service Unavailable")
+		}
+	}
+	return f.fakeSendGridClient.GetSpecificTeammate(ctx, username, onBehalfOf)
+}
+
+// TestTeammateBuilder_List_RetriedSubuserPageEmitsTheSameTeammates proves a
+// subuser page that fails on its second teammate's parent-scope check emits
+// both teammates when the syncer calls it again with the same token and
+// session, and that a page run again after it succeeded emits the same
+// teammates without checking them again.
+func TestTeammateBuilder_List_RetriedSubuserPageEmitsTheSameTeammates(t *testing.T) {
+	ctx := context.Background()
+	client := &onePageFake{
+		fakeSendGridClient: fakeSendGridClient{
+			globalTeammates: []*models.Teammate{{Username: "global-admin", Email: "global-admin@example.com"}},
+			subusers:        []models.Subuser{{Id: 1, Username: "sub1", Email: "sub1@example.com"}},
+			subuserTeammates: map[string][]*models.Teammate{"sub1": {
+				{Username: "local-1", Email: "local-1@example.com"},
+				{Username: "global-admin", Email: "global-admin@example.com"},
+				{Username: "local-2", Email: "local-2@example.com"},
+			}},
+		},
+		failOnce: map[string]bool{"local-2": true},
+	}
+	tb := newTeammateBuilder(client, true)
+	sub1, err := rs.NewResourceID(subuserResourceType, 1)
+	require.NoError(t, err)
+	opts := rs.SyncOpAttrs{Session: newFakeSessionStore()}
+
+	_, _, err = tb.List(ctx, sub1, opts)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+
+	emitted := func() []string {
+		rv, results, err := tb.List(ctx, sub1, opts)
+		require.NoError(t, err)
+		require.Equal(t, "3", results.NextPageToken)
+		var ids []string
+		for _, r := range rv {
+			ids = append(ids, r.Id.Resource)
+		}
+		return ids
+	}
+	require.Equal(t, []string{"local-1", "local-2"}, emitted(), "the retried page")
+	require.Equal(t, []string{"local-1", "global-admin", "local-2", "local-2"}, client.checks, "only the failed check is made again")
+
+	require.Equal(t, []string{"local-1", "local-2"}, emitted(), "the page run again")
+	require.Len(t, client.checks, 4, "no check is made again")
+
+	// Under a second subuser the same teammates are covered by sub1.
+	client.subusers = append(client.subusers, models.Subuser{Id: 2, Username: "sub2", Email: "sub2@example.com"})
+	client.subuserTeammates["sub2"] = client.subuserTeammates["sub1"]
+	sub2, err := rs.NewResourceID(subuserResourceType, 2)
+	require.NoError(t, err)
+	rv, _, err := tb.List(ctx, sub2, opts)
+	require.NoError(t, err)
+	require.Empty(t, rv)
+}
+
+// flakySessionStore fails the first read of each key in failOnce, as a session
+// store that loses a read in the middle of a sync.
+type flakySessionStore struct {
+	*fakeSessionStore
+
+	failOnce map[string]bool
+}
+
+func (f *flakySessionStore) Get(ctx context.Context, key string, opts ...sessions.SessionStoreOption) ([]byte, bool, error) {
+	if f.failOnce[key] {
+		delete(f.failOnce, key)
+		return nil, false, errors.New("session read failed")
+	}
+	return f.fakeSessionStore.Get(ctx, key, opts...)
+}
+
+// TestTeammateBuilder_List_CoverageReadErrorEmitsNothingTwice proves a failed
+// coverage read fails the List instead of passing for "not recorded yet",
+// which would emit the teammate under a second subuser and move its coverage
+// there, and that the retried List reads the coverage the first subuser wrote.
+func TestTeammateBuilder_List_CoverageReadErrorEmitsNothingTwice(t *testing.T) {
+	ctx := ctxzap.ToContext(context.Background(), zap.NewNop())
+	shared := []*models.Teammate{{Username: "local-1", Email: "local-1@example.com"}}
+	client := &fakeSendGridClient{
+		subusers: []models.Subuser{
+			{Id: 1, Username: "sub1", Email: "sub1@example.com"},
+			{Id: 2, Username: "sub2", Email: "sub2@example.com"},
+		},
+		subuserTeammates: map[string][]*models.Teammate{"sub1": shared, "sub2": shared},
+	}
+	tb := newTeammateBuilder(client, true)
+	store := &flakySessionStore{fakeSessionStore: newFakeSessionStore(), failOnce: map[string]bool{}}
+	opts := rs.SyncOpAttrs{Session: store}
+
+	sub1, err := rs.NewResourceID(subuserResourceType, 1)
+	require.NoError(t, err)
+	sub2, err := rs.NewResourceID(subuserResourceType, 2)
+	require.NoError(t, err)
+
+	rv, _, err := tb.List(ctx, sub1, opts)
+	require.NoError(t, err)
+	require.Len(t, rv, 1)
+	require.Equal(t, "local-1", rv[0].Id.Resource)
+
+	store.failOnce[teammateCoveredSessionKeyPrefix+"local-1"] = true
+	rv, _, err = tb.List(ctx, sub2, opts)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "baton-sendgrid: failed to read teammate coverage for local-1")
+	require.Empty(t, rv, "no teammate is emitted under the second subuser")
+
+	rv, _, err = tb.List(ctx, sub2, opts)
+	require.NoError(t, err)
+	require.Empty(t, rv, "the retry reads the recorded coverage")
+	require.Equal(t, "1", string(store.data[teammateCoveredSessionKeyPrefix+"local-1"]), "the coverage still points at the first subuser")
 }

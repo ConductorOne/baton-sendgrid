@@ -2,13 +2,12 @@ package client
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"github.com/conductorone/baton-sdk/pkg/pagination"
 	"github.com/conductorone/baton-sdk/pkg/uhttp"
@@ -45,6 +44,8 @@ var (
 	SubusersEndpoint              = "v3/subusers"
 	SpecificSubusersEndpoint      = "v3/subusers/%s"
 	SubusersWebsiteAccessEndpoint = "v3/subusers/%s/website_access"
+
+	ScopesEndpoint = "v3/scopes"
 )
 
 type CustomErrField struct {
@@ -53,20 +54,32 @@ type CustomErrField struct {
 }
 
 func (c CustomErrField) Error() string {
-	return fmt.Sprintf("field: %s.json, message: %s.json", c.Field, c.Message)
-}
-
-type CustomErr struct {
-	Errors []CustomErrField `json:"errors"`
-}
-
-func (c CustomErr) Error() error {
-	errorsResult := make([]error, len(c.Errors))
-	for i, err := range c.Errors {
-		errorsResult[i] = err
+	// SendGrid sends "field": null, and on some 403s the string "null".
+	if c.Field == "" || c.Field == "null" {
+		return c.Message
 	}
+	return fmt.Sprintf("field: %s, message: %s", c.Field, c.Message)
+}
 
-	return errors.Join(errorsResult...)
+// CustomErr is the uhttp.ErrorResponse for SendGrid. It binds both error
+// envelopes the API returns: the fielded {"errors":[...]} array and the flat
+// {"message": "..."}.
+type CustomErr struct {
+	FlatMessage string           `json:"message"` // flat envelope: {"message": "..."}
+	Errors      []CustomErrField `json:"errors"`
+}
+
+// Message renders the vendor detail as one line: the flat message first (when
+// present), then each fielded entry. It is "" when neither is set.
+func (c CustomErr) Message() string {
+	msgs := make([]string, 0, len(c.Errors)+1)
+	if c.FlatMessage != "" {
+		msgs = append(msgs, c.FlatMessage)
+	}
+	for _, e := range c.Errors {
+		msgs = append(msgs, e.Error())
+	}
+	return strings.Join(msgs, "; ")
 }
 
 // SendGridClient is a client for the SendGrid API.
@@ -140,7 +153,8 @@ func (h *SendGridClient) DeleteTeammate(ctx context.Context, username Username, 
 
 // GetSpecificTeammate Retrieve a specific teammate with scopes.
 // onBehalfOf, when non-empty, scopes the lookup to a subuser. Pass "" to look up
-// the teammate at parent scope. The response is http-cached, so this is for
+// the teammate at parent scope. A NotFound error (HTTP 404) means the teammate
+// does not exist at that scope. The response is http-cached, so this is for
 // read-only callers (sync); reads whose result feeds a write must use
 // GetSpecificTeammateNoCache.
 func (h *SendGridClient) GetSpecificTeammate(ctx context.Context, username Username, onBehalfOf OnBehalfOf) (*models.TeammateScope, error) {
@@ -282,6 +296,18 @@ func (h *SendGridClient) GetPendingTeammates(ctx context.Context, pToken *pagina
 	return response.Result, nextTokenPage(offset, len(response.Result)), nil
 }
 
+// GetScopes returns the permission scopes assigned to the authenticating API
+// key. The response is a single unpaginated {"scopes": [string]} object.
+// https://www.twilio.com/docs/sendgrid/api-reference/api-key-permissions/retrieve-a-list-of-scopes-for-which-this-user-has-access
+func (h *SendGridClient) GetScopes(ctx context.Context) ([]string, error) {
+	var res models.ScopesResponse
+	err := h.doRequest(ctx, http.MethodGet, h.getUrl(ScopesEndpoint), &res, nil)
+	if err != nil {
+		return nil, err
+	}
+	return res.Scopes, nil
+}
+
 // DeletePendingTeammate Delete a pending teammate invitation.
 // https://www.twilio.com/docs/sendgrid/api-reference/teammates/delete-pending-teammate
 func (h *SendGridClient) DeletePendingTeammate(ctx context.Context, token string) error {
@@ -395,21 +421,6 @@ func (h *SendGridClient) getUrl(endPoint string) *url.URL {
 	return h.baseUrl.JoinPath(endPoint)
 }
 
-func getError(resp *http.Response) (CustomErr, error) {
-	bytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return CustomErr{}, err
-	}
-
-	var cErr CustomErr
-	err = json.Unmarshal(bytes, &cErr)
-	if err != nil {
-		return cErr, err
-	}
-
-	return cErr, nil
-}
-
 func nextTokenPage(offset, count int) string {
 	return strconv.Itoa(offset + count)
 }
@@ -446,11 +457,6 @@ func (h *SendGridClient) doRequest(
 	body interface{},
 	extraOpts ...uhttp.RequestOption,
 ) error {
-	var (
-		resp *http.Response
-		err  error
-	)
-
 	reqOpts := []uhttp.RequestOption{
 		uhttp.WithHeader(AuthHeaderName, fmt.Sprintf("Bearer %s", h.apiKey)),
 		uhttp.WithJSONBody(body),
@@ -467,41 +473,17 @@ func (h *SendGridClient) doRequest(
 		return err
 	}
 
-	// Build request options
-	doOptions := []uhttp.DoOption{}
-	// If the response target is not nil, unmarshal the response into it
+	// A CustomErr per request, since the option decodes into it and a reused
+	// one would keep the previous response's detail. Callers that expect no
+	// response body pass a nil res and get no success decoding.
+	doOpts := []uhttp.DoOption{uhttp.WithErrorResponse(&CustomErr{})}
 	if res != nil {
-		doOptions = append(doOptions, uhttp.WithResponse(&res))
+		doOpts = append(doOpts, uhttp.WithJSONResponse(res))
 	}
 
-	resp, err = h.httpClient.Do(req, doOptions...)
+	resp, err := h.httpClient.Do(req, doOpts...)
 	if resp != nil {
 		defer resp.Body.Close()
 	}
-
-	if resp != nil {
-		switch resp.StatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusBadRequest:
-			// err here already carries the right gRPC status code for this
-			// HTTP status (uhttp.BaseHttpClient.Do wraps it automatically via
-			// GrpcCodeFromHTTPStatus) — join it with the response body's
-			// field-level detail rather than replacing it, so callers can
-			// keep checking status.Code(err). errors.Join ignores nil
-			// arguments, so this is safe even when the body has no fielded
-			// errors or fails to parse.
-			cErr, parseErr := getError(resp)
-			if parseErr != nil {
-				return err
-			}
-			return errors.Join(err, cErr.Error())
-		}
-
-		return err
-	}
-
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return err
 }
