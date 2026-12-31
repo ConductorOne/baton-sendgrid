@@ -44,6 +44,27 @@ type TeammateInvitation struct {
 	ExpirationDate int64    `json:"expiration_date"`
 }
 
+// SSOTeammateCreate is the request body for POST /v3/sso/teammates.
+// SendGrid rejects a body that combines is_admin with persona or scopes,
+// or persona with scopes, so exactly one of the three is populated.
+type SSOTeammateCreate struct {
+	Email     string   `json:"email"`
+	FirstName string   `json:"first_name"`
+	LastName  string   `json:"last_name"`
+	IsAdmin   bool     `json:"is_admin"`
+	Persona   string   `json:"persona,omitempty"`
+	Scopes    []string `json:"scopes,omitempty"`
+}
+
+// SSOTeammate is the response of POST /v3/sso/teammates. SendGrid does not
+// return a username for a freshly created SSO teammate; the email address
+// is the username.
+type SSOTeammate struct {
+	Teammate
+	Scopes                     []string `json:"scopes"`
+	HasRestrictedSubuserAccess bool     `json:"has_restricted_subuser_access"`
+}
+
 type Subuser struct {
 	Disabled bool   `json:"disabled"`
 	Email    string `json:"email"`

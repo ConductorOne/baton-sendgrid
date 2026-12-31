@@ -13,6 +13,7 @@ sidebarTitle: "Twilio SendGrid"
 | Resource     | Sync | Provision |
 | :--- | :--- | :--- |
 | Scopes | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> |
+| SSO teammate invitations | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> |  |
 | Subusers | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> |  |
 | Teammates | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> |  |
 | Teammate invitations | <Icon icon="square-check" iconType="solid"  color="#c937ae"/> |  |
@@ -25,6 +26,11 @@ New teammates are invited by email with optional scopes and admin permissions:
 
 * `is_admin`: Whether the teammate has admin privileges (default: false). 
 * `scopes`: List of permission scopes for non-admin teammates (default: "user.profile.read"). Scopes are ignored when `is_admin` is true, as admins have full access.
+
+Single sign-on (SSO) teammates are created through the SendGrid SSO Teammates API by selecting the **SSO Teammate Invitation** resource type when creating the account. SendGrid creates the teammate immediately and sends no email, so the result appears as a teammate resource. SSO must be configured on the SendGrid account, and the email must match the address assigned to the user in your identity provider.
+
+* `first_name`, `last_name`: Required for an SSO teammate.
+* `persona`: Optional SendGrid persona: `accountant`, `developer`, `marketer`, or `observer`. Scopes are ignored when a persona is set, and both are ignored when `is_admin` is true, because the SendGrid API accepts only one of the three. When none of them is set, SendGrid applies its own default.
 
 ## Gather SendGrid credentials 
 

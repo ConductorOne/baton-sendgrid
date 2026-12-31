@@ -14,6 +14,25 @@
     },
     {
       "resourceType": {
+        "id": "sso_teammate_invitation",
+        "displayName": "SSO Teammate Invitation",
+        "traits": [
+          "TRAIT_USER"
+        ],
+        "annotations": [
+          {
+            "@type": "type.googleapis.com/c1.connector.v2.SkipEntitlementsAndGrants"
+          }
+        ]
+      },
+      "capabilities": [
+        "CAPABILITY_SYNC",
+        "CAPABILITY_ACCOUNT_PROVISIONING"
+      ],
+      "permissions": {}
+    },
+    {
+      "resourceType": {
         "id": "subuser",
         "displayName": "Subuser",
         "traits": [
@@ -28,7 +47,7 @@
     {
       "resourceType": {
         "id": "teammate",
-        "displayName": "teammate",
+        "displayName": "Teammate",
         "traits": [
           "TRAIT_USER"
         ]
